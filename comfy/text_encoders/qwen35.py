@@ -448,6 +448,11 @@ class GatedDeltaNet(nn.Module):
             key = key.repeat_interleave(rep, dim=2)
 
         # Delta rule
+        if (delta_rule is torch_chunk_gated_delta_rule
+                and query.device.type == "hpu" and query.dtype in (torch.bfloat16, torch.float32)
+                and not comfy.model_management.args.disable_comfy_compiler
+                and not comfy.model_management.in_training and not torch.is_grad_enabled()):
+            delta_rule = hpu_gated_delta.compiled_prefill(delta_rule)
         core_attn_out, last_recurrent_state = delta_rule(
             query, key, value, g=g, beta=beta,
             initial_state=None,
