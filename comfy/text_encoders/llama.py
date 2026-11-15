@@ -1304,6 +1304,9 @@ class BaseGenerate:
     def init_kv_cache(self, batch, max_cache_len, device, execution_dtype):
         return self.model.init_kv_cache(batch, max_cache_len, device, execution_dtype)
 
+    def _generation_forward(self, embeds, past_key_values):
+        return self.model.forward
+
     def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
         return self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
 
@@ -1346,6 +1349,7 @@ class BaseGenerate:
             cache = cache.load(model_state, device)
             self.restore_generation_state(state, cache, generator)
             past_key_values = cache.caches
+        generation_forward = self._generation_forward(embeds, past_key_values)
 
         generated_token_ids = []
         pbar = comfy.utils.ProgressBar(max_length)
@@ -1394,7 +1398,7 @@ class BaseGenerate:
                 if step == 0:
                     x, _, past_key_values = self.prefill(embeds, past_key_values, position_ids=position_ids, input_ids=current_input_ids, **extra, embeds_info=embeds_info)
                 else:
-                    x, _, past_key_values = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, input_ids=current_input_ids, position_ids=position_ids, **extra, embeds_info=None)
+                    x, _, past_key_values = generation_forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, input_ids=current_input_ids, position_ids=position_ids, **extra, embeds_info=None)
                 logits = self.logits(x)[:, -1]
                 if penalty_mask is None and penalize:
                     # allocated on the (unbracketed) first step; later steps only index_fill_ it
