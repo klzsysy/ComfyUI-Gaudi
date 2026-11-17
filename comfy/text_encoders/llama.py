@@ -1307,6 +1307,9 @@ class BaseGenerate:
     def _generation_forward(self, embeds, past_key_values):
         return self.model.forward
 
+    def _generation_readback_size(self, embeds, past_key_values):
+        return 1
+
     def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
         return self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
 
@@ -1350,8 +1353,10 @@ class BaseGenerate:
             self.restore_generation_state(state, cache, generator)
             past_key_values = cache.caches
         generation_forward = self._generation_forward(embeds, past_key_values)
+        readback_size = self._generation_readback_size(embeds, past_key_values)
 
         generated_token_ids = []
+        pending_tokens = []
         pbar = comfy.utils.ProgressBar(max_length)
 
         # MRoPE: prefill uses explicit 3D position_ids, decode continues from the last position
@@ -1415,9 +1420,14 @@ class BaseGenerate:
                 if step > 0 and compile_allocations:
                     comfy.model_prefetch.malloc_graph_end()
 
-                token_id = decode_tokens[0].item()
-                generated_token_ids.append(token_id)
-                report_generated_tokens(generated_token_ids)
+                if readback_size == 1:
+                    received = [decode_tokens[0].item()]
+                else:
+                    pending_tokens.append(decode_tokens[0].clone())
+                    received = []
+                    if len(pending_tokens) == readback_size or step + 1 == max_length:
+                        received = torch.stack(pending_tokens).reshape(-1).tolist()
+                        pending_tokens.clear()
 
                 if step == 0 and hasattr(self.model.embed_tokens, "_v"):
                     # prefill's transients can evict body pages and lower the VBAR watermark: let the decode fault them back
@@ -1427,10 +1437,12 @@ class BaseGenerate:
 
                 if step > 0 and next_pos is not None:
                     next_pos += 1
-                pbar.update(1)
-
-                if token_id in stop_tokens:
-                    break
+                for token_id in received:
+                    generated_token_ids.append(token_id)
+                    report_generated_tokens(generated_token_ids)
+                    pbar.update(1)
+                    if token_id in stop_tokens:
+                        return generated_token_ids
         finally:
             comfy.model_prefetch.cleanup_prefetch_queues()
 
