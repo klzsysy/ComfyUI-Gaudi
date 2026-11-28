@@ -16,9 +16,12 @@ if [[ "${COMFY_HPU_DISABLE_QWEN35_TPC:-0}" != "1" ]]; then
         echo "Missing Gaudi2 Qwen3.5 TPC kernels in $PWD/build/hpu. Run ./init-hpu.sh first (or set COMFY_HPU_DISABLE_QWEN35_TPC=1 to disable)." >&2
         exit 1
     fi
-    if [[ -f scripts/gaudi/build_qwen35_tpc.py ]] && ! .venv/bin/python scripts/gaudi/build_qwen35_tpc.py --check >/dev/null 2>&1; then
-        echo "Gaudi2 Qwen3.5 TPC kernels in $PWD/build/hpu are out of date. Run ./init-hpu.sh first (or set COMFY_HPU_DISABLE_QWEN35_TPC=1 to disable)." >&2
-        exit 1
+    if [[ -f scripts/gaudi/build_qwen35_tpc.py ]]; then
+        if ! tpc_check_err=$(.venv/bin/python scripts/gaudi/build_qwen35_tpc.py --check 2>&1); then
+            echo "Gaudi2 Qwen3.5 TPC kernels in $PWD/build/hpu are out of date. Run ./init-hpu.sh first (or set COMFY_HPU_DISABLE_QWEN35_TPC=1 to disable)." >&2
+            [[ -n "$tpc_check_err" ]] && printf '%s\n' "$tpc_check_err" >&2
+            exit 1
+        fi
     fi
     if [[ ":$GC_KERNEL_PATH:" != *":$qwen35_tpc_library:"* ]]; then
         export GC_KERNEL_PATH="$GC_KERNEL_PATH:$qwen35_tpc_library"

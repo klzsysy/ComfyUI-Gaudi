@@ -57,13 +57,10 @@ def _resolve_tpc_clang():
     if override:
         p = Path(override)
         return str(p) if p.is_file() and os.access(p, os.X_OK) else None
-    found = shutil.which("tpc-clang")
-    if found:
-        return found
     for candidate in ("/opt/habanalabs/bin/tpc-clang", "/usr/bin/tpc-clang"):
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
-    return None
+    return shutil.which("tpc-clang")
 
 
 def _resolve_habana_include():
@@ -140,21 +137,29 @@ def compute_fingerprint(root: Path, compiler=None, gxx=None, habana_inc=None):
     }
 
 
-def _outputs_ready(build: Path, fingerprint: dict, runtime_only: bool = False):
+def _check_outputs_reason(build: Path, fingerprint: dict, runtime_only: bool = False):
     kernel_lib = build / "libcomfy_qwen35_tpc.so"
     bridge_lib = build / "comfy_qwen35_tpc_bridge.so"
     fp_file = build / FINGERPRINT_NAME
-    if not (kernel_lib.is_file() and bridge_lib.is_file() and fp_file.is_file()):
-        return False
+    if not (kernel_lib.is_file() and bridge_lib.is_file()):
+        return "missing built libraries"
+    if not fp_file.is_file():
+        return "missing fingerprint file"
     try:
         saved = json.loads(fp_file.read_text())
     except (OSError, ValueError):
-        return False
+        return "unreadable fingerprint file"
     if not isinstance(saved, dict):
-        return False
-    if runtime_only:
-        return all(saved.get(k) == fingerprint.get(k) for k in RUNTIME_KEYS)
-    return saved == fingerprint
+        return "invalid fingerprint format"
+    keys = RUNTIME_KEYS if runtime_only else sorted(set(saved) | set(fingerprint))
+    mismatched = [k for k in keys if saved.get(k) != fingerprint.get(k)]
+    if mismatched:
+        return f"fingerprint mismatch: {', '.join(mismatched)}"
+    return None
+
+
+def _outputs_ready(build: Path, fingerprint: dict, runtime_only: bool = False):
+    return _check_outputs_reason(build, fingerprint, runtime_only=runtime_only) is None
 
 
 def _check_prereqs():
@@ -274,10 +279,18 @@ def main(argv=None):
     root = Path(__file__).resolve().parents[2]
     build = root / "build" / "hpu"
 
+    if args.check:
+        rt_fp = compute_fingerprint(root)
+        mismatch = _check_outputs_reason(build, rt_fp, runtime_only=True)
+        if mismatch is None:
+            return 0
+        print(f"Gaudi2 Qwen3.5 TPC kernel check failed ({mismatch}).", file=sys.stderr)
+        return 1
+
     prereqs, reason = _check_prereqs()
     if prereqs is None:
         # Allow slim runtime environments without compilers to reuse verified prebuilt libraries.
-        if (args.ensure or args.check) and not args.force:
+        if args.ensure and not args.force:
             rt_fp = compute_fingerprint(root)
             if _outputs_ready(build, rt_fp, runtime_only=True):
                 return 0
@@ -286,9 +299,6 @@ def main(argv=None):
 
     compiler, gxx, habana_inc = prereqs
     fingerprint = compute_fingerprint(root, compiler, gxx, habana_inc)
-
-    if args.check:
-        return 0 if _outputs_ready(build, fingerprint) else 1
 
     if args.ensure and not args.force and _outputs_ready(build, fingerprint):
         return 0

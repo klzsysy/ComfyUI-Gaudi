@@ -17,12 +17,13 @@ flock -x 200
 
 is_server() {
     [[ "$1" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null &&
-        [[ "$(readlink "/proc/$1/cwd")" == "$root" ]] &&
+        [[ "$(readlink "/proc/$1/cwd" 2>/dev/null || true)" == "$root" ]] &&
+        [[ -r "/proc/$1/cmdline" ]] &&
         [[ "$(tr '\0' '\n' 2>/dev/null < "/proc/$1/cmdline" | sed -n '2p')" == main.py ]]
 }
 
 if [[ -f .run/hpu.pid ]]; then
-    read -r pid < .run/hpu.pid
+    read -r pid < .run/hpu.pid || pid=""
     if is_server "$pid"; then
         echo "ComfyUI HPU is already running (PID $pid)."
         exit 0
@@ -40,9 +41,12 @@ if [[ "${COMFY_HPU_DISABLE_QWEN35_TPC:-0}" != "1" ]]; then
         echo "Missing Gaudi2 Qwen3.5 TPC kernels in $root/build/hpu. Run ./init-hpu.sh first (or set COMFY_HPU_DISABLE_QWEN35_TPC=1 to disable)." >&2
         exit 1
     fi
-    if [[ -f "$root/scripts/gaudi/build_qwen35_tpc.py" ]] && ! .venv/bin/python "$root/scripts/gaudi/build_qwen35_tpc.py" --check >/dev/null 2>&1; then
-        echo "Gaudi2 Qwen3.5 TPC kernels in $root/build/hpu are out of date. Run ./init-hpu.sh first (or set COMFY_HPU_DISABLE_QWEN35_TPC=1 to disable)." >&2
-        exit 1
+    if [[ -f "$root/scripts/gaudi/build_qwen35_tpc.py" ]]; then
+        if ! tpc_check_err=$(.venv/bin/python "$root/scripts/gaudi/build_qwen35_tpc.py" --check 2>&1); then
+            echo "Gaudi2 Qwen3.5 TPC kernels in $root/build/hpu are out of date. Run ./init-hpu.sh first (or set COMFY_HPU_DISABLE_QWEN35_TPC=1 to disable)." >&2
+            [[ -n "$tpc_check_err" ]] && printf '%s\n' "$tpc_check_err" >&2
+            exit 1
+        fi
     fi
 fi
 
