@@ -523,9 +523,11 @@ def test_mtp_batch_steps_and_kv_bucket_exact_equivalence(hpu_env, monkeypatch):
         assert other == outputs[0], f"Batch/bucket mismatch: {other} != {outputs[0]}"
 
 
-def test_tpc_build_script_fingerprint_and_slim_runtime_reuse(tmp_path, monkeypatch):
+def test_tpc_build_script_fingerprint_and_slim_runtime_reuse(tmp_path, monkeypatch, capsys):
     import json
+    import os
     from pathlib import Path
+    import shutil
     import scripts.gaudi.build_qwen35_tpc as builder
 
     root = Path(builder.__file__).resolve().parents[2]
@@ -547,15 +549,63 @@ def test_tpc_build_script_fingerprint_and_slim_runtime_reuse(tmp_path, monkeypat
     assert builder._outputs_ready(fake_build, fp_full, runtime_only=False)
     assert builder._outputs_ready(fake_build, fp_rt, runtime_only=True)
 
+    # Different build-tool paths (e.g. /usr/bin/tpc-clang vs /opt/habanalabs/bin/tpc-clang across shells)
+    # must pass runtime_only checks while still being detected by full build checks.
+    fp_other_tools = dict(
+        fp_full,
+        tpc_clang=["/opt/habanalabs/bin/tpc-clang", 123, 456],
+        gxx=["/home/linuxbrew/.linuxbrew/bin/g++", 789, 1011],
+    )
+    assert builder._outputs_ready(fake_build, fp_other_tools, runtime_only=True)
+    assert not builder._outputs_ready(fake_build, fp_other_tools, runtime_only=False)
+    reason = builder._check_outputs_reason(fake_build, fp_other_tools, runtime_only=False)
+    assert reason and "tpc_clang" in reason and "gxx" in reason
+
     # Stale source hash -> rejected for both full and slim runtime-only checks
     stale = dict(fp_full, sources_sha256="0" * 64)
     (fake_build / builder.FINGERPRINT_NAME).write_text(json.dumps(stale))
     assert not builder._outputs_ready(fake_build, fp_full, runtime_only=False)
     assert not builder._outputs_ready(fake_build, fp_rt, runtime_only=True)
+    stale_reason = builder._check_outputs_reason(fake_build, fp_rt, runtime_only=True)
+    assert stale_reason and "sources_sha256" in stale_reason
 
-    # Missing compiler with no valid prebuilt outputs -> returns non-zero cleanly
+    # End-to-end main(["--check"]) uses runtime-only keys (immune to PATH/compiler differences) and reports reason on mismatch.
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "scripts" / "gaudi").mkdir(parents=True)
+    (fake_repo / "comfy" / "text_encoders").mkdir(parents=True)
+    (fake_repo / "comfy" / "text_encoders" / "hpu_qwen35_tpc").symlink_to(
+        root / "comfy" / "text_encoders" / "hpu_qwen35_tpc"
+    )
+    fake_script = fake_repo / "scripts" / "gaudi" / "build_qwen35_tpc.py"
+    shutil.copy2(root / "scripts" / "gaudi" / "build_qwen35_tpc.py", fake_script)
+    repo_build = fake_repo / "build" / "hpu"
+    repo_build.mkdir(parents=True)
+    (repo_build / "libcomfy_qwen35_tpc.so").write_bytes(b"lib")
+    (repo_build / "comfy_qwen35_tpc_bridge.so").write_bytes(b"bridge")
+
+    monkeypatch.setattr(builder, "__file__", str(fake_script))
+    saved_fp = builder.compute_fingerprint(fake_repo)
+    saved_fp["tpc_clang"] = ["/usr/bin/tpc-clang", 100, 200]
+    saved_fp["gxx"] = ["/usr/bin/g++", 300, 400]
+    (repo_build / builder.FINGERPRINT_NAME).write_text(json.dumps(saved_fp))
+    monkeypatch.setenv("TPC_CLANG", str(tmp_path / "different-tpc-clang"))
+    assert builder.main(["--check"]) == 0
+
+    (repo_build / builder.FINGERPRINT_NAME).write_text(json.dumps(dict(saved_fp, sources_sha256="f" * 64)))
+    capsys.readouterr()
+    assert builder.main(["--check"]) == 1
+    assert "sources_sha256" in capsys.readouterr().err
+
+    # _resolve_tpc_clang() prefers explicit TPC_CLANG, then canonical /opt/habanalabs/bin over PATH.
     monkeypatch.setenv("TPC_CLANG", str(tmp_path / "nonexistent-tpc-clang"))
     assert builder._resolve_tpc_clang() is None
+    monkeypatch.delenv("TPC_CLANG", raising=False)
+    monkeypatch.setattr(os.path, "isfile", lambda p: p in ("/opt/habanalabs/bin/tpc-clang", "/usr/bin/tpc-clang"))
+    monkeypatch.setattr(os, "access", lambda p, m: p in ("/opt/habanalabs/bin/tpc-clang", "/usr/bin/tpc-clang"))
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/tpc-clang" if name == "tpc-clang" else None)
+    assert builder._resolve_tpc_clang() == "/opt/habanalabs/bin/tpc-clang"
+    monkeypatch.setattr(os.path, "isfile", lambda p: False)
+    assert builder._resolve_tpc_clang() == "/usr/bin/tpc-clang"
 
 
 def test_hpu_init_and_start_scripts_separation(tmp_path):
@@ -572,9 +622,11 @@ def test_hpu_init_and_start_scripts_separation(tmp_path):
     (work / "scripts" / "gaudi").mkdir(parents=True)
     init_dst = work / "init-hpu.sh"
     start_root_dst = work / "start-hpu.sh"
+    stop_root_dst = work / "stop-hpu.sh"
     start_dst = work / "scripts" / "gaudi" / "start.sh"
     shutil.copy2(repo_root / "init-hpu.sh", init_dst)
     shutil.copy2(repo_root / "start-hpu.sh", start_root_dst)
+    shutil.copy2(repo_root / "stop-hpu.sh", stop_root_dst)
     shutil.copy2(repo_root / "scripts" / "gaudi" / "start.sh", start_dst)
     shutil.copy2(repo_root / "uv.toml", work / "uv.toml")
     (work / "scripts" / "gaudi" / "build_qwen35_tpc.py").write_text("# stub\n")
@@ -598,7 +650,10 @@ def test_hpu_init_and_start_scripts_separation(tmp_path):
         "from pathlib import Path\n"
         "if sys.argv[1].endswith('build_qwen35_tpc.py'):\n"
         "    assert '--check' in sys.argv\n"
-        "    raise SystemExit(0 if os.environ.get('STUB_CHECK_OK', '1') == '1' else 1)\n"
+        "    if os.environ.get('STUB_CHECK_OK', '1') != '1':\n"
+        "        print('Gaudi2 Qwen3.5 TPC kernel check failed (fingerprint mismatch: sources_sha256).', file=sys.stderr)\n"
+        "        raise SystemExit(1)\n"
+        "    raise SystemExit(0)\n"
         "assert sys.argv[1] == 'main.py'\n"
         "Path(os.environ['STUB_OUT']).write_text(json.dumps({\n"
         "    'gc_kernel_path': os.environ.get('GC_KERNEL_PATH', ''),\n"
@@ -631,16 +686,36 @@ def test_hpu_init_and_start_scripts_separation(tmp_path):
         assert f'"{pkg}"' in uv_toml_text
     assert "manager_requirements.txt" in (repo_root / "init-hpu.sh").read_text()
 
-    # 5. Stale build/hpu/*.so (--check fails) -> fails fast prompting init-hpu.sh
+    # 5. Stale build/hpu/*.so (--check fails) -> fails fast prompting init-hpu.sh and surfaces mismatch detail
     (work / "build" / "hpu").mkdir(parents=True)
     (work / "build" / "hpu" / "libcomfy_qwen35_tpc.so").write_bytes(b"old")
     (work / "build" / "hpu" / "comfy_qwen35_tpc_bridge.so").write_bytes(b"old")
-    proc_stale = subprocess.run(
-        ["bash", str(start_dst)], cwd=str(work), env={**base_env, "STUB_CHECK_OK": "0"},
+    for stale_cmd in (["bash", str(start_dst)], ["bash", str(start_root_dst)]):
+        proc_stale = subprocess.run(
+            stale_cmd, cwd=str(work), env={**base_env, "STUB_CHECK_OK": "0"},
+            capture_output=True, text=True,
+        )
+        assert proc_stale.returncode != 0
+        assert "out of date" in proc_stale.stderr and "init-hpu.sh" in proc_stale.stderr
+        assert "sources_sha256" in proc_stale.stderr
+
+    # 5b. Empty stale .run/hpu.pid (e.g. after abrupt shutdown) is cleaned up cleanly by stop-hpu.sh and start-hpu.sh
+    (work / ".run").mkdir(exist_ok=True)
+    (work / ".run" / "hpu.pid").write_text("")
+    proc_stop_empty = subprocess.run(
+        ["bash", str(stop_root_dst)], cwd=str(work), env=base_env,
         capture_output=True, text=True,
     )
-    assert proc_stale.returncode != 0
-    assert "out of date" in proc_stale.stderr and "init-hpu.sh" in proc_stale.stderr
+    assert proc_stop_empty.returncode == 0
+    assert not (work / ".run" / "hpu.pid").exists()
+    (work / ".run" / "hpu.pid").write_text("")
+    proc_start_empty = subprocess.run(
+        ["bash", str(start_root_dst)], cwd=str(work), env={**base_env, "STUB_CHECK_OK": "0"},
+        capture_output=True, text=True,
+    )
+    assert proc_start_empty.returncode != 0
+    assert not (work / ".run" / "hpu.pid").exists()
+    assert "sources_sha256" in proc_start_empty.stderr
 
     # 6. Ready build/hpu/*.so -> appends libcomfy_qwen35_tpc.so to GC_KERNEL_PATH (without duplicating)
     out_ok = tmp_path / "out_ok.json"
