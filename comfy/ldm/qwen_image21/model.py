@@ -150,7 +150,13 @@ def _modulated_norm(norm, x, scale, prefix_len, zero):
     s_prefix, s_target = scale
     if comfy.model_management.in_training:
         out = norm(x)
+        if prefix_len >= x.shape[1]:
+            return out * (1 + s_prefix)
+        if prefix_len == 0:
+            return out * (1 + s_target)
         return torch.cat([out[:, :prefix_len] * (1 + s_prefix), out[:, prefix_len:] * (1 + s_target)], dim=1)
+    if prefix_len >= x.shape[1]:
+        return comfy.quant_ops.ck.adaln(x, s_prefix, zero, norm.eps)
     out = comfy.quant_ops.ck.adaln(x, s_target, zero, norm.eps)
     if prefix_len:
         out[:, :prefix_len] = comfy.quant_ops.ck.adaln(x[:, :prefix_len], s_prefix, zero, norm.eps)
@@ -159,9 +165,14 @@ def _modulated_norm(norm, x, scale, prefix_len, zero):
 
 def _gated_residual(x, y, gate, prefix_len):
     g_prefix, g_target = gate
+    if prefix_len >= x.shape[1]:
+        x.addcmul_(y, g_prefix)
+        return x
+    if prefix_len == 0:
+        x.addcmul_(y, g_target)
+        return x
     x[:, prefix_len:].addcmul_(y[:, prefix_len:], g_target)
-    if prefix_len:
-        x[:, :prefix_len].addcmul_(y[:, :prefix_len], g_prefix)
+    x[:, :prefix_len].addcmul_(y[:, :prefix_len], g_prefix)
     return x
 
 
@@ -202,7 +213,12 @@ class QwenImage21TransformerBlock(nn.Module):
 
     def forward(self, x, mod, pe, attn_fn, prefix_len, transformer_options={}):
         scale1, gate1, scale2, gate2, zero = mod
-        x = _gated_residual(x, self.attn(_modulated_norm(self.img_norm1, x, scale1, prefix_len, zero), pe, attn_fn, prefix_len, transformer_options), gate1, prefix_len)
+        attn_out = None
+        if prefix_len == x.shape[1] and transformer_options.get("hpu_fast_attention"):
+            attn_out = hpu.prefix_fill_attn_fp8(self, x, mod, pe, attn_fn, transformer_options)
+        if attn_out is None:
+            attn_out = self.attn(_modulated_norm(self.img_norm1, x, scale1, prefix_len, zero), pe, attn_fn, prefix_len, transformer_options)
+        x = _gated_residual(x, attn_out, gate1, prefix_len)
         x = _gated_residual(x, self.img_mlp(_modulated_norm(self.img_norm2, x, scale2, prefix_len, zero)), gate2, prefix_len)
         if x.dtype == torch.float16:
             x.clamp_(-65504, 65504)
@@ -287,12 +303,21 @@ def block_causal_attention(segments, transformer_options={}, cache=None, block_i
             cache.put(block_index, torch.stack([k[:, :prefix_len], v[:, :prefix_len]], dim=1))
         outs = []
         for i, (start, end, mask) in enumerate(segments):
-            query = AttentionTensorContainer(q[:, start:end].flatten(2))
-            key = AttentionTensorContainer(k[:, :end].flatten(2))
-            value = AttentionTensorContainer(v[:, :end].flatten(2))
-            if i == len(segments) - 1:
+            out = hpu.prefix_segment_attention(
+                q, k, v, start, end, heads, mask,
+                transformer_options=transformer_options,
+                preferred_attention=preferred_attention,
+            )
+            if out is None:
+                query = AttentionTensorContainer(q[:, start:end].flatten(2))
+                key = AttentionTensorContainer(k[:, :end].flatten(2))
+                value = AttentionTensorContainer(v[:, :end].flatten(2))
+                if i == len(segments) - 1:
+                    del q, k, v
+                out = attention(query, key, value, heads, mask=mask, transformer_options=transformer_options, preferred_attention=preferred_attention)
+            elif i == len(segments) - 1:
                 del q, k, v
-            outs.append(attention(query, key, value, heads, mask=mask, transformer_options=transformer_options, preferred_attention=preferred_attention))
+            outs.append(out)
         return torch.cat(outs, dim=1) if len(outs) > 1 else outs[0]
     return attn
 
@@ -509,6 +534,7 @@ class QwenImage21Transformer2DModel(nn.Module):
     def _forward(self, x, timesteps, context, ref_latents=None, image_slots=None, transformer_options={}, prefix_cache=None, **kwargs):
         transformer_options = transformer_options.copy()
         transformer_options.setdefault("hpu_fast_attention", self.hpu_fp8_attention)
+        transformer_options["_qwen21_hpu_add_masks"] = {}
         B, C, H, W = x.shape
         dtype = x.dtype
         ref_latents = list(ref_latents or [])

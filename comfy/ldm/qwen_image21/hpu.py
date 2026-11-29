@@ -5,17 +5,23 @@ from functools import lru_cache
 import torch
 import torch.nn.functional as F
 
+import comfy.model_management
 import comfy.ops
 import comfy.quant_ops
 from comfy.ldm.modules import hpu_attention
 from comfy.ldm.modules.attention import AttentionTensorContainer
 
 _hpu_tpc = None
+_FusedSDPA = None
 if hasattr(torch, "hpu"):
     try:
         from comfy.text_encoders import hpu_qwen35_tpc as _hpu_tpc
     except Exception:
         _hpu_tpc = None
+    try:
+        from habana_frameworks.torch.hpex.kernels import FusedSDPA as _FusedSDPA
+    except Exception:
+        _FusedSDPA = None
 
 
 def _bf16(value):
@@ -437,3 +443,157 @@ def prefix_attention_bf16(block, x, mod, pe, pk, pv, options, pending):
     completed.record()
     pending.append(completed)
     return output
+
+
+def _merge_bf16_expmax_out(res: tuple, queries: int) -> torch.Tensor:
+    if len(res) == 2:
+        o0, s0 = res
+        return (o0.float() / s0[:, :queries].unsqueeze(-1)).to(o0.dtype)
+    o0, s0, m0, o1, s1, m1 = res
+    s0, m0 = s0[:, :queries], m0[:, :queries]
+    s1, m1 = s1[:, :queries], m1[:, :queries]
+    mm = torch.maximum(m0, m1)
+    w0 = torch.exp(m0 - mm)
+    w1 = torch.exp(m1 - mm)
+    denom = (w0 * s0 + w1 * s1).unsqueeze(-1)
+    return ((o0.float() * w0.unsqueeze(-1) + o1.float() * w1.unsqueeze(-1)) / denom).to(o0.dtype)
+
+
+def _merge_fp8_expmax_out(res: tuple, v_scales: torch.Tensor, queries: int) -> torch.Tensor:
+    vs = v_scales[:, 0].view(32, 1, 1)
+    if len(res) == 2:
+        o0, s0 = res
+        return (o0.float() * (vs / s0[:, :queries].unsqueeze(-1))).to(o0.dtype)
+    o0, s0, m0, o1, s1, m1 = res
+    s0, m0 = s0[:, :queries], m0[:, :queries]
+    s1, m1 = s1[:, :queries], m1[:, :queries]
+    mm = torch.maximum(m0, m1)
+    w0 = torch.exp(m0 - mm)
+    w1 = torch.exp(m1 - mm)
+    denom = (w0 * s0 + w1 * s1).unsqueeze(-1)
+    return ((o0.float() * w0.unsqueeze(-1) + o1.float() * w1.unsqueeze(-1)) * (vs / denom)).to(o0.dtype)
+
+
+def prefix_segment_attention(q, k, v, start, end, heads, mask, transformer_options=None, preferred_attention=None):
+    """HPU fast path for block-causal prefix segments (masked text via FusedSDPA, unmasked image via RMW SRAM)."""
+    if (q.device.type != "hpu" or q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or comfy.model_management.in_training or comfy.model_management.args.disable_comfy_compiler):
+        return None
+    opts = transformer_options or {}
+    if "optimized_attention_override" in opts or (preferred_attention is not None and preferred_attention.method is not None):
+        return None
+    B, _, H, D = q.shape
+    if H != heads:
+        return None
+    Q = end - start
+    K = end
+
+    if mask is not None:
+        if (_FusedSDPA is None or mask.dtype != torch.bool or mask.ndim != 2
+                or D < 64 or tuple(mask.shape) != (Q, K)):
+            return None
+        cache = opts.get("_qwen21_hpu_add_masks")
+        mask_key = id(mask)
+        add_mask = cache.get(mask_key) if cache is not None else None
+        if add_mask is None:
+            add_mask = torch.zeros((1, 1, Q, K), dtype=torch.bfloat16, device=q.device).masked_fill_(
+                ~mask.view(1, 1, Q, K), torch.finfo(torch.bfloat16).min / 4
+            )
+            if cache is not None:
+                cache[mask_key] = add_mask
+        out = _FusedSDPA.apply(
+            q[:, start:end].transpose(1, 2).contiguous(),
+            k[:, :end].transpose(1, 2).contiguous(),
+            v[:, :end].transpose(1, 2).contiguous(),
+            add_mask, 0.0, False, None, "None", False,
+        )
+        return out.transpose(1, 2).reshape(B, Q, H * D)
+
+    if (_hpu_tpc is None or not _hpu_tpc.available
+            or B != 1 or H != 32 or D != 128 or Q < 4096 or K < 4096):
+        return None
+
+    if opts.get("hpu_fast_attention", False):
+        if not opts.get("hpu_fp8_rmw", True) or not hpu_attention.rmw_qwen_fp8_expmax_supported(Q, K, 32):
+            return None
+        _, total_k_pad, _ = hpu_attention.rmw_qwen_fp8_expmax_layout(K)
+        pad = total_k_pad - K
+        qh = (q[0, start:end].transpose(0, 1).float() * float(hpu_attention.QWEN_FP8_EXPMAX_Q_SCALE)).to(torch.bfloat16).contiguous()
+        k_src = k[0, :K]
+        kh = (torch.cat((k_src, _bf16_zero_pad(q.device)[:pad]), dim=0) if pad else k_src).transpose(0, 1).contiguous()
+        v_src = v[0, :K]
+        split_p = start if 1 <= start < K else 1
+        pv = v_src[:split_p].contiguous()
+        v_raw = v_src[split_p:K].reshape(K - split_p, 4096).contiguous()
+        v_scales = (v_src.abs().amax(dim=(0, 2)).float().clamp_min(1e-12) / 240.0).unsqueeze(-1).expand(32, 64).contiguous()
+        vh_fp8 = _hpu_tpc.qwen_v_quant_fp8(v_raw, pv, v_scales, 3).view(32, total_k_pad, 128)
+        res = hpu_attention.rmw_qwen_fp8_expmax_attention_prepared(qh, kh, vh_fp8, K)
+        out_h = _merge_fp8_expmax_out(res, v_scales, Q)
+        return out_h.transpose(0, 1).reshape(1, Q, 4096)
+
+    if not opts.get("hpu_bf16_rmw", True) or not hpu_attention.rmw_bf16_expmax_supported(Q, K, 32):
+        return None
+    _, total_k_pad, _ = hpu_attention.rmw_bf16_expmax_layout(K)
+    pad = total_k_pad - K
+    sc_t = _bf16_qk_scale(q.device)
+    qh = (q[0, start:end].transpose(0, 1) * sc_t).contiguous()
+    k_src = k[0, :K]
+    v_src = v[0, :K]
+    if pad:
+        z_pad = _bf16_zero_pad(q.device)[:pad]
+        kh = (torch.cat((k_src, z_pad), dim=0).transpose(0, 1) * sc_t).contiguous()
+        vh = torch.cat((v_src, z_pad), dim=0).transpose(0, 1).contiguous()
+    else:
+        kh = (k_src.transpose(0, 1) * sc_t).contiguous()
+        vh = v_src.transpose(0, 1).contiguous()
+    res = hpu_attention.rmw_bf16_expmax_attention_prepared(qh, kh, vh, K)
+    out_h = _merge_bf16_expmax_out(res, Q)
+    return out_h.transpose(0, 1).reshape(1, Q, 4096)
+
+
+def prefix_fill_attn_fp8(block, x, mod, pe, attn_fn, options):
+    """Fused adaln + shared FP8 input quantization for Q/K/V during Step-0 prefix fill."""
+    if (_hpu_tpc is None or not _hpu_tpc.available
+            or x.device.type != "hpu" or x.dtype != torch.bfloat16 or pe.dtype != torch.float32
+            or x.shape[0] != 1 or x.shape[1] < 16 or x.shape[2] != 4096
+            or pe.device != x.device or len(mod) != 5
+            or torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or comfy.model_management.in_training or comfy.model_management.args.disable_comfy_compiler
+            or options.get("patches") or options.get("patches_replace")
+            or comfy.ops.has_forward_hooks(block)):
+        return None
+    attn = block.attn
+    if attn.heads != 32 or getattr(attn.norm_q, "weight_function", None) or getattr(attn.norm_k, "weight_function", None):
+        return None
+    qkv_projs = (attn.to_q, attn.to_k, attn.to_v)
+    if not all(_dynamic_fp8(layer) for layer in qkv_projs):
+        return None
+    if any(tuple(layer.weight.shape) != (4096, 4096) for layer in qkv_projs):
+        return None
+
+    N = x.shape[1]
+    sp1 = (1.0 + mod[0][0][0, 0]).contiguous()
+    x0 = x[0].contiguous()
+    with contextlib.ExitStack() as stack:
+        qkv_weights = []
+        for linear in qkv_projs:
+            weight, _ = stack.enter_context(comfy.ops.CastBiasWeightContext(
+                linear, x, dtype=linear.weight.dtype, bias_dtype=x.dtype, compute_dtype=x.dtype,
+                offloadable=True, want_requant=True))
+            qkv_weights.extend((weight._qdata, weight._params.scale))
+        nq = stack.enter_context(comfy.ops.CastBiasWeightContext(attn.norm_q, x, offloadable=True))[0]
+        nk = stack.enter_context(comfy.ops.CastBiasWeightContext(attn.norm_k, x, offloadable=True))[0]
+        _, qi, sc = _hpu_tpc.qwen_res_adaln_quant(x0, x0, sp1, sp1, 0, float(block.img_norm1.eps))
+        sc2 = sc.unsqueeze(-1)
+        q = torch.ops.hpu.fp8_gemm_v2(qi, False, qkv_weights[0], True, None, torch.bfloat16, sc2, qkv_weights[1], None, False).view(1, N, 32, 128)
+        k = torch.ops.hpu.fp8_gemm_v2(qi, False, qkv_weights[2], True, None, torch.bfloat16, sc2, qkv_weights[3], None, False).view(1, N, 32, 128)
+        v = torch.ops.hpu.fp8_gemm_v2(qi, False, qkv_weights[4], True, None, torch.bfloat16, sc2, qkv_weights[5], None, False).view(1, N, 32, 128)
+        q = F.rms_norm(q, (128,), nq, attn.norm_q.eps)
+        k = F.rms_norm(k, (128,), nk, attn.norm_k.eps)
+        cos = torch.stack((pe[..., 0, 0], pe[..., 1, 1]), dim=-1).flatten(-2)
+        sin = torch.stack((-pe[..., 0, 1], pe[..., 1, 0]), dim=-1).flatten(-2)
+        q = torch.ops.hpu.rotary_pos_embedding(q.to(pe.dtype), sin, cos, None, 0, 1).to(q.dtype)
+        k = torch.ops.hpu.rotary_pos_embedding(k.to(pe.dtype), sin, cos, None, 0, 1).to(k.dtype)
+    q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
+    return attn.to_out[0](attn_fn(q, k, v, attn.heads, preferred_attention=attn.comfy_attention))
