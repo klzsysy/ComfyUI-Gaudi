@@ -1,3 +1,4 @@
+import contextlib
 import os
 
 import torch
@@ -9,7 +10,7 @@ from comfy import sd1_clip
 import comfy.model_management
 import comfy.ops
 import comfy.text_encoders.qwen_vl
-from .qwen35 import Qwen35VisionModel
+from .qwen35 import Qwen35VisionModel, _hpu_vision_dtype
 from .llama import BaseLlama, BaseQwen3, BaseGenerate, Llama2_, Qwen3VL_2BConfig, Qwen3VL_4BConfig, Qwen3VL_8BConfig, Qwen3VL_32BConfig
 
 
@@ -62,12 +63,60 @@ class Qwen3VL(BaseLlama, BaseQwen3, BaseGenerate, torch.nn.Module):
         self.visual = Qwen3VLVisionModel(vision_config, device=device, dtype=dtype, ops=operations)
         self.dtype = dtype
 
+    @contextlib.contextmanager
+    def vision_embed_cache(self):
+        if comfy.model_management.in_training or torch.is_grad_enabled() or comfy.ops.has_forward_hooks(self.visual):
+            yield
+            return
+        prev = getattr(self, "_vision_embed_cache", None)
+        cache = {}
+        self._vision_embed_cache = cache
+        try:
+            yield
+        finally:
+            cache.clear()
+            self._vision_embed_cache = prev
+
+    def _use_hpu_bf16_llm(self, device, past_key_values):
+        dev = torch.device(device)
+        if (dev.type != "hpu"
+                or past_key_values is not None
+                or os.environ.get("COMFY_HPU_DISABLE_QWEN3VL_BF16", "0") == "1"
+                or comfy.model_management.in_training
+                or torch.is_grad_enabled()
+                or comfy.ops.has_forward_hooks(self.model)
+                or not comfy.model_management.should_use_bf16(dev)):
+            return False
+        emb = self.model.embed_tokens
+        if emb.weight.dtype != torch.bfloat16 and not getattr(emb, "comfy_cast_weights", False):
+            return False
+        if len(self.model.layers) > 0:
+            proj = getattr(self.model.layers[0].self_attn, "q_proj", None)
+            if proj is not None and proj.weight.dtype != torch.bfloat16 and not getattr(proj, "comfy_cast_weights", False):
+                return False
+        return True
+
     def preprocess_embed(self, embed, device):
         if embed["type"] == "image":
+            data = embed["data"]
+            cache = getattr(self, "_vision_embed_cache", None)
+            key = None
+            if (cache is not None and torch.is_tensor(data)
+                    and not comfy.model_management.in_training and not torch.is_grad_enabled()
+                    and not comfy.ops.has_forward_hooks(self.visual)):
+                ver = None if data.is_inference() else data._version
+                key = (id(data), ver, tuple(data.shape), data.dtype, str(data.device), str(torch.device(device)))
+                cached = cache.get(key)
+                if cached is not None:
+                    return cached
             # Qwen3-VL normalizes to [-1, 1] (mean/std 0.5), unlike Qwen2.5-VL's CLIP normalization.
-            image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(embed["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
-            merged, deepstack = self.visual(image.to(device, dtype=torch.float32), grid)
-            return merged, {"grid": grid, "deepstack": deepstack}
+            image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(data, patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
+            vision_dtype = _hpu_vision_dtype(self.visual, device)
+            merged, deepstack = self.visual(image.to(device, dtype=vision_dtype), grid)
+            result = (merged, {"grid": grid, "deepstack": deepstack})
+            if key is not None:
+                cache[key] = result
+            return result
         return None, None
 
     def build_image_inputs(self, embeds, embeds_info):
@@ -98,6 +147,11 @@ class Qwen3VL(BaseLlama, BaseQwen3, BaseGenerate, torch.nn.Module):
         position_ids = kwargs.pop("position_ids", None)
         visual_pos_masks = kwargs.pop("visual_pos_masks", None)
         deepstack_embeds = kwargs.pop("deepstack_embeds", None)
+        device = embeds.device if embeds is not None else self.model.embed_tokens.weight.device
+        if self._use_hpu_bf16_llm(device, kwargs.get("past_key_values")):
+            if embeds is not None and embeds.dtype != torch.bfloat16:
+                embeds = embeds.to(torch.bfloat16)
+            dtype = torch.bfloat16
         if embeds is not None and position_ids is None:
             position_ids, visual_pos_masks, deepstack_embeds = self.build_image_inputs(embeds, embeds_info)
         return self.model(
@@ -149,7 +203,7 @@ class Qwen3VLClipModel(sd1_clip.SDClipModel):
         initial_tokens = [t for t in tokens_only[0] if isinstance(t, int)] if self.penalize_prompt else []
         return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed,
                                          initial_tokens=initial_tokens, presence_penalty=presence_penalty, position_ids=position_ids,
-                                         visual_pos_masks=visual_pos_masks, deepstack_embeds=deepstack)
+                                         visual_pos_masks=visual_pos_masks, deepstack_embeds=deepstack, embeds_info=embeds_info)
 
 
 class Qwen3VLTEModel(sd1_clip.SD1ClipModel):

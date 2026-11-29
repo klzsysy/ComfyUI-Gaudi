@@ -16,7 +16,7 @@ import comfy.ops
 import comfy_kitchen
 from comfy_kitchen.int8_decode import is_available as int8_decode_is_available
 from comfy.quant_ops import QuantizedTensor
-from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_for_device
+from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, attention_pytorch, optimized_attention_for_device
 from comfy import sd1_clip
 import comfy.text_encoders.qwen_vl
 
@@ -804,6 +804,27 @@ class Qwen35VisionRotaryEmbedding(nn.Module):
         return freqs
 
 
+def _hpu_vision_dtype(visual, device):
+    dev = torch.device(device)
+    if (dev.type == "hpu"
+            and os.environ.get("COMFY_HPU_DISABLE_VISION_BF16", "0") != "1"
+            and not comfy.model_management.in_training
+            and not torch.is_grad_enabled()
+            and not comfy.ops.has_forward_hooks(visual)
+            and comfy.model_management.should_use_bf16(dev)):
+        proj = getattr(getattr(visual, "patch_embed", None), "proj", None)
+        weight = getattr(proj, "weight", None)
+        if weight is not None and weight.dtype != torch.bfloat16 and not getattr(proj, "comfy_cast_weights", False):
+            return torch.float32
+        return torch.bfloat16
+    return torch.float32
+
+
+def _hpu_vision_sdpa(q, k, v, heads, skip_reshape=True, **kwargs):
+    out = hpu_kv_attention.FusedSDPA.apply(q.contiguous(), k.contiguous(), v.contiguous(), None, 0.0, False, None, "None", False)
+    return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+
+
 class Qwen35VisionAttention(nn.Module):
     def __init__(self, hidden_size, num_heads, device=None, dtype=None, ops=None):
         super().__init__()
@@ -814,27 +835,53 @@ class Qwen35VisionAttention(nn.Module):
         self.qkv = ops.Linear(self.dim, self.dim * 3, bias=True, device=device, dtype=dtype)
         self.proj = ops.Linear(self.dim, self.dim, device=device, dtype=dtype)
 
-    def forward(self, x, cu_seqlens, position_embeddings, optimized_attention=None):
+    def forward(self, x, cu_seqlens, position_embeddings, optimized_attention=None, lengths=None, rope_cs=None):
         seq_length = x.shape[0]
-        query_states, key_states, value_states = (
-            self.qkv(x).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
-        )
-        query_states, key_states = apply_rope(query_states, key_states, position_embeddings)
+        if lengths is None:
+            lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
 
-        # Process per-sequence attention
-        lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
-        q_splits = torch.split(query_states, lengths, dim=0)
-        k_splits = torch.split(key_states, lengths, dim=0)
-        v_splits = torch.split(value_states, lengths, dim=0)
+        if rope_cs is not None:
+            cos_r, sin_r = rope_cs
+            q, k, v = (
+                self.qkv(x).reshape(seq_length, 3, self.num_heads, -1).permute(1, 2, 0, 3).unsqueeze(1).unbind(0)
+            )
+            q = torch.ops.hpu.rotary_pos_embedding(q.float(), sin_r, cos_r, None, 0, 0).to(x.dtype)
+            k = torch.ops.hpu.rotary_pos_embedding(k.float(), sin_r, cos_r, None, 0, 0).to(x.dtype)
+            if len(lengths) == 1:
+                attn_output = optimized_attention(q, k, v, self.num_heads, skip_reshape=True)
+            else:
+                q_splits = torch.split(q, lengths, dim=2)
+                k_splits = torch.split(k, lengths, dim=2)
+                v_splits = torch.split(v, lengths, dim=2)
+                attn_outputs = [
+                    optimized_attention(qs, ks, vs, self.num_heads, skip_reshape=True)
+                    for qs, ks, vs in zip(q_splits, k_splits, v_splits)
+                ]
+                attn_output = torch.cat(attn_outputs, dim=1)
+        else:
+            query_states, key_states, value_states = (
+                self.qkv(x).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+            )
+            query_states, key_states = apply_rope(query_states, key_states, position_embeddings)
 
-        attn_outputs = []
-        for q, k, v in zip(q_splits, k_splits, v_splits):
-            q = q.transpose(0, 1).unsqueeze(0)
-            k = k.transpose(0, 1).unsqueeze(0)
-            v = v.transpose(0, 1).unsqueeze(0)
-            attn_outputs.append(optimized_attention(q, k, v, self.num_heads, skip_reshape=True))
+            if len(lengths) == 1:
+                q = query_states.transpose(0, 1).unsqueeze(0)
+                k = key_states.transpose(0, 1).unsqueeze(0)
+                v = value_states.transpose(0, 1).unsqueeze(0)
+                attn_output = optimized_attention(q, k, v, self.num_heads, skip_reshape=True)
+            else:
+                q_splits = torch.split(query_states, lengths, dim=0)
+                k_splits = torch.split(key_states, lengths, dim=0)
+                v_splits = torch.split(value_states, lengths, dim=0)
 
-        attn_output = torch.cat(attn_outputs, dim=1)
+                attn_outputs = []
+                for q, k, v in zip(q_splits, k_splits, v_splits):
+                    q = q.transpose(0, 1).unsqueeze(0)
+                    k = k.transpose(0, 1).unsqueeze(0)
+                    v = v.transpose(0, 1).unsqueeze(0)
+                    attn_outputs.append(optimized_attention(q, k, v, self.num_heads, skip_reshape=True))
+
+                attn_output = torch.cat(attn_outputs, dim=1)
         attn_output = attn_output.reshape(seq_length, -1)
         return self.proj(attn_output)
 
@@ -848,8 +895,15 @@ class Qwen35VisionBlock(nn.Module):
         self.attn = Qwen35VisionAttention(hidden_size, num_heads, device=device, dtype=dtype, ops=ops)
         self.mlp = Qwen35VisionMLP(hidden_size, intermediate_size, device=device, dtype=dtype, ops=ops)
 
-    def forward(self, x, cu_seqlens, position_embeddings, optimized_attention=None):
-        x = x + self.attn(self.norm1(x), cu_seqlens=cu_seqlens, position_embeddings=position_embeddings, optimized_attention=optimized_attention)
+    def forward(self, x, cu_seqlens, position_embeddings, optimized_attention=None, lengths=None, rope_cs=None):
+        x = x + self.attn(
+            self.norm1(x),
+            cu_seqlens=cu_seqlens,
+            position_embeddings=position_embeddings,
+            optimized_attention=optimized_attention,
+            lengths=lengths,
+            rope_cs=rope_cs,
+        )
         return x + self.mlp(self.norm2(x))
 
 
@@ -921,12 +975,13 @@ class Qwen35VisionModel(nn.Module):
         embeddings = embeddings.flatten(1)
         return embeddings
 
-    def fast_pos_embed_interpolate(self, grid_thw):
+    def fast_pos_embed_interpolate(self, grid_thw, dtype=None):
         grid_thw_list = grid_thw.tolist()
         grid_ts = [int(row[0]) for row in grid_thw_list]
         grid_hs = [int(row[1]) for row in grid_thw_list]
         grid_ws = [int(row[2]) for row in grid_thw_list]
         device = self.pos_embed.weight.device
+        weight_dtype = dtype if dtype is not None else self.pos_embed.weight.dtype
         idx_list = [[] for _ in range(4)]
         weight_list = [[] for _ in range(4)]
         for t, h, w in grid_thw_list:
@@ -935,30 +990,30 @@ class Qwen35VisionModel(nn.Module):
             w_idxs = torch.linspace(0, self.num_grid_per_side - 1, w, device=device)
             h_idxs_floor = h_idxs.int()
             w_idxs_floor = w_idxs.int()
-            h_idxs_ceil = (h_idxs.int() + 1).clip(max=self.num_grid_per_side - 1)
-            w_idxs_ceil = (w_idxs.int() + 1).clip(max=self.num_grid_per_side - 1)
+            h_idxs_ceil = (h_idxs_floor + 1).clip(max=self.num_grid_per_side - 1)
+            w_idxs_ceil = (w_idxs_floor + 1).clip(max=self.num_grid_per_side - 1)
             dh = h_idxs - h_idxs_floor
             dw = w_idxs - w_idxs_floor
             base_h = h_idxs_floor * self.num_grid_per_side
             base_h_ceil = h_idxs_ceil * self.num_grid_per_side
-            indices = [
-                (base_h[None].T + w_idxs_floor[None]).flatten(),
-                (base_h[None].T + w_idxs_ceil[None]).flatten(),
-                (base_h_ceil[None].T + w_idxs_floor[None]).flatten(),
-                (base_h_ceil[None].T + w_idxs_ceil[None]).flatten(),
-            ]
-            weights = [
-                ((1 - dh)[None].T * (1 - dw)[None]).flatten(),
-                ((1 - dh)[None].T * dw[None]).flatten(),
-                (dh[None].T * (1 - dw)[None]).flatten(),
-                (dh[None].T * dw[None]).flatten(),
-            ]
+            indices = (
+                (base_h[:, None] + w_idxs_floor[None, :]).flatten(),
+                (base_h[:, None] + w_idxs_ceil[None, :]).flatten(),
+                (base_h_ceil[:, None] + w_idxs_floor[None, :]).flatten(),
+                (base_h_ceil[:, None] + w_idxs_ceil[None, :]).flatten(),
+            )
+            weights = (
+                ((1 - dh)[:, None] * (1 - dw)[None, :]).flatten(),
+                ((1 - dh)[:, None] * dw[None, :]).flatten(),
+                (dh[:, None] * (1 - dw)[None, :]).flatten(),
+                (dh[:, None] * dw[None, :]).flatten(),
+            )
             for j in range(4):
-                idx_list[j].extend(indices[j].tolist())
-                weight_list[j].extend(weights[j].tolist())
-        idx_tensor = torch.tensor(idx_list, dtype=torch.long, device=device)
-        weight_tensor = torch.tensor(weight_list, dtype=self.pos_embed.weight.dtype, device=device)
-        pos_embeds = self.pos_embed(idx_tensor).to(device) * weight_tensor[:, :, None]
+                idx_list[j].append(indices[j])
+                weight_list[j].append(weights[j])
+        idx_tensor = torch.stack([c[0] if len(c) == 1 else torch.cat(c) for c in idx_list]).to(dtype=torch.long)
+        weight_tensor = torch.stack([c[0] if len(c) == 1 else torch.cat(c) for c in weight_list]).to(dtype=weight_dtype)
+        pos_embeds = self.pos_embed(idx_tensor).to(device=device, dtype=weight_dtype) * weight_tensor[:, :, None]
         patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
         patch_pos_embeds = patch_pos_embeds.split([h * w for h, w in zip(grid_hs, grid_ws)])
         patch_pos_embeds_permute = []
@@ -971,12 +1026,12 @@ class Qwen35VisionModel(nn.Module):
                 .flatten(0, 4)
             )
             patch_pos_embeds_permute.append(pos_embed)
-        return torch.cat(patch_pos_embeds_permute)
+        return patch_pos_embeds_permute[0] if len(patch_pos_embeds_permute) == 1 else torch.cat(patch_pos_embeds_permute)
 
     def forward(self, x, grid_thw, premerge=None):
         # premerge: optional {block index: None}, filled with those blocks' outputs (before any merger)
         x = self.patch_embed(x)
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw).to(x.device)
+        pos_embeds = self.fast_pos_embed_interpolate(grid_thw, dtype=x.dtype).to(device=x.device, dtype=x.dtype)
         x = x + pos_embeds
         rotary_pos_emb = self.rot_pos_emb(grid_thw).to(x.device)
         seq_len = x.shape[0]
@@ -987,14 +1042,36 @@ class Qwen35VisionModel(nn.Module):
         sin = emb.sin().unsqueeze(-2)
         sin_half = sin.shape[-1] // 2
         position_embeddings = (cos, sin[..., :sin_half], -sin[..., sin_half:])
+        lengths = [int(h) * int(w) for t, h, w in grid_thw.tolist() for _ in range(int(t))]
         cu_seqlens = torch.repeat_interleave(
             grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
         ).cumsum(dim=0, dtype=torch.int32)
         cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
         optimized_attention = optimized_attention_for_device(x.device, mask=False, small_input=True)
+        rope_cs = None
+        if (x.device.type == "hpu"
+                and x.dtype == torch.bfloat16
+                and optimized_attention is attention_pytorch
+                and getattr(hpu_kv_attention, "FusedSDPA", None) is not None
+                and os.environ.get("COMFY_HPU_DISABLE_VISION_BF16", "0") != "1"
+                and not comfy.model_management.in_training
+                and not torch.is_grad_enabled()
+                and not comfy.ops.has_forward_hooks(self)):
+            optimized_attention = _hpu_vision_sdpa
+            rope_cs = (
+                cos.permute(1, 0, 2).unsqueeze(0).contiguous(),
+                sin.permute(1, 0, 2).unsqueeze(0).contiguous(),
+            )
         deepstack_features = []
         for layer_num, blk in enumerate(self.blocks):
-            x = blk(x, cu_seqlens=cu_seqlens, position_embeddings=position_embeddings, optimized_attention=optimized_attention)
+            x = blk(
+                x,
+                cu_seqlens=cu_seqlens,
+                position_embeddings=position_embeddings,
+                optimized_attention=optimized_attention,
+                lengths=lengths,
+                rope_cs=rope_cs,
+            )
             if self.deepstack_merger_list is not None and layer_num in self.deepstack_visual_indexes:
                 deepstack_features.append(self.deepstack_merger_list[self.deepstack_visual_indexes.index(layer_num)](x))
             if premerge is not None and layer_num in premerge:
@@ -1079,14 +1156,15 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         return modules
 
     def preprocess_embed(self, embed, device):
+        vision_dtype = _hpu_vision_dtype(self.visual, device)
         if embed["type"] == "image":
             # Qwen3.5 normalizes to [-1, 1] (mean/std 0.5), same as Qwen3-VL.
             image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(embed["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
-            return self.visual(image.to(device, dtype=torch.float32), grid), grid
+            return self.visual(image.to(device, dtype=vision_dtype), grid), grid
         if embed["type"] == "video":
             height, width = embed["size"]
             video, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_video(embed["data"], height, width, patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
-            return self.visual(video.to(device, dtype=torch.float32), grid), grid
+            return self.visual(video.to(device, dtype=vision_dtype), grid), grid
         return None, None
 
     def forward(self, x, attention_mask=None, embeds=None, num_tokens=None, intermediate_output=None, final_layer_norm_intermediate=True, dtype=None, embeds_info=[], past_key_values=None):

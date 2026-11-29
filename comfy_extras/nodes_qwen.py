@@ -1,3 +1,4 @@
+import contextlib
 import node_helpers
 import comfy.utils
 import math
@@ -173,8 +174,20 @@ class TextEncodeQwenImage21(io.ComfyNode):
                 ref_latents.append(vae.encode(s))
 
         keep_vision = len(ref_latents) == 0
-        positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt, images=images_vl, keep_vision=keep_vision, prevent_empty_text=True))
-        negative = clip.encode_from_tokens_scheduled(clip.tokenize(negative_prompt, images=images_vl, keep_vision=keep_vision, prevent_empty_text=True))
+        vision_cache_ctx = contextlib.nullcontext()
+        if images_vl:
+            clip_model = getattr(getattr(clip, "cond_stage_model", None), "qwen3vl_8b", None)
+            transformer = getattr(clip_model, "transformer", None)
+            patcher = getattr(clip, "patcher", None)
+            hooks_active = (
+                getattr(patcher, "forced_hooks", None) is not None
+                or getattr(clip, "apply_hooks_to_conds", None) is not None
+            )
+            if not hooks_active and hasattr(transformer, "vision_embed_cache"):
+                vision_cache_ctx = transformer.vision_embed_cache()
+        with vision_cache_ctx:
+            positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt, images=images_vl, keep_vision=keep_vision, prevent_empty_text=True))
+            negative = clip.encode_from_tokens_scheduled(clip.tokenize(negative_prompt, images=images_vl, keep_vision=keep_vision, prevent_empty_text=True))
         if len(ref_latents) > 0:
             positive = node_helpers.conditioning_set_values(positive, {"reference_latents": ref_latents}, append=True)
             negative = node_helpers.conditioning_set_values(negative, {"reference_latents": ref_latents}, append=True)

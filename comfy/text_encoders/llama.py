@@ -10,7 +10,7 @@ import comfy.utils
 import comfy_kitchen
 from comfy_kitchen.int8_decode import Int8DecodeCache
 
-from comfy.ldm.modules.attention import optimized_attention_for_device
+from comfy.ldm.modules.attention import attention_pytorch, optimized_attention_for_device
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
@@ -735,7 +735,22 @@ def rope_matrix(freqs_cis):
     return matrix.reshape(*matrix.shape[:-1], 2, 2)
 
 
+@dataclass(slots=True)
+class _HPUNativeRope:
+    cos: torch.Tensor
+    sin: torch.Tensor
+
+
+def _hpu_causal_sdpa(q, k, v, heads, mask=None, skip_reshape=True, **kwargs):
+    out = hpu_kv_attention.FusedSDPA.apply(q.contiguous(), k.contiguous(), v.contiguous(), None, 0.0, True, None, "None", False)
+    return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+
+
 def apply_rope(xq, xk, freqs_cis):
+    if type(freqs_cis) is _HPUNativeRope:
+        xq = torch.ops.hpu.rotary_pos_embedding(xq.float(), freqs_cis.sin, freqs_cis.cos, None, 0, 0).to(xq.dtype)
+        xk = torch.ops.hpu.rotary_pos_embedding(xk.float(), freqs_cis.sin, freqs_cis.cos, None, 0, 0).to(xk.dtype)
+        return xq, xk
     matrix = rope_matrix(freqs_cis)
     if matrix.ndim == 5:
         matrix = matrix.unsqueeze(0)
@@ -1112,21 +1127,62 @@ class Llama2_(nn.Module):
                 position_ids = torch.arange(past_len, past_len + seq_len, device=x.device).unsqueeze(0)
             freqs_cis = self.compute_freqs_cis(position_ids, x.device)
 
-        mask = None
-        if attention_mask is not None:
-            mask = 1.0 - attention_mask.to(x.dtype).reshape((attention_mask.shape[0], 1, -1, attention_mask.shape[-1])).expand(attention_mask.shape[0], 1, seq_len, attention_mask.shape[-1])
-            mask = mask.masked_fill(mask.to(torch.bool), torch.finfo(x.dtype).min / 4)
+        hpu_bf16_encode = (
+            x.device.type == "hpu"
+            and x.dtype == torch.bfloat16
+            and past_key_values is None
+            and self.config.transformer_type == "llama"
+            and not comfy.model_management.in_training
+            and not torch.is_grad_enabled()
+            and not comfy.ops.has_forward_hooks(self)
+        )
+        if hpu_bf16_encode and isinstance(freqs_cis, tuple) and len(freqs_cis) == 3:
+            cos, sin_a, neg_sin_b = freqs_cis
+            cos_f = cos.unsqueeze(0) if cos.ndim == 3 else cos
+            sin_f = torch.cat((sin_a, -neg_sin_b), dim=-1)
+            if sin_f.ndim == 3:
+                sin_f = sin_f.unsqueeze(0)
+            freqs_cis = _HPUNativeRope(cos_f.float().contiguous(), sin_f.float().contiguous())
+
+        hpu_causal_sdpa = (
+            hpu_bf16_encode
+            and seq_len > 1
+            and getattr(hpu_kv_attention, "FusedSDPA", None) is not None
+            and self.config.head_dim % 2 == 0
+            and self.config.num_attention_heads % self.config.num_key_value_heads == 0
+            and (
+                attention_mask is None
+                or (
+                    num_tokens is not None
+                    and attention_mask.ndim == 2
+                    and tuple(attention_mask.shape) == (x.shape[0], seq_len)
+                    and len(num_tokens) == x.shape[0]
+                    and all(int(n) == seq_len for n in num_tokens)
+                )
+            )
+            and optimized_attention_for_device(x.device, mask=True, small_input=True) is attention_pytorch
+        )
+
+        if hpu_causal_sdpa:
+            mask = None
+            optimized_attention = _hpu_causal_sdpa
+        else:
+            mask = None
+            if attention_mask is not None:
+                mask = 1.0 - attention_mask.to(x.dtype).reshape((attention_mask.shape[0], 1, -1, attention_mask.shape[-1])).expand(attention_mask.shape[0], 1, seq_len, attention_mask.shape[-1])
+                mask = mask.masked_fill(mask.to(torch.bool), torch.finfo(x.dtype).min / 4)
+
+            spec_decode = fixed_kv and any(isinstance(kv, FixedKVState) for kv in past_key_values) and 2 <= seq_len <= SPEC_ROWS and past_len > 0 and attention_mask is None
+            if seq_len > 1 and not spec_decode:  # spec verify: the staircase decode bias is causal
+                causal_mask = torch.empty(past_len + seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
+                if mask is not None:
+                    mask += causal_mask
+                else:
+                    mask = causal_mask
+
+            optimized_attention = optimized_attention_for_device(x.device, mask=mask is not None, small_input=True)
 
         spec_decode = fixed_kv and any(isinstance(kv, FixedKVState) for kv in past_key_values) and 2 <= seq_len <= SPEC_ROWS and past_len > 0 and attention_mask is None
-        if seq_len > 1 and not spec_decode:  # spec verify: the staircase decode bias is causal
-            causal_mask = torch.empty(past_len + seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
-            if mask is not None:
-                mask += causal_mask
-            else:
-                mask = causal_mask
-
-        optimized_attention = optimized_attention_for_device(x.device, mask=mask is not None, small_input=True)
-
         enable_graph = self.graph_dynamic_vbar_blocks and (fixed_kv_decode or spec_decode)
         if enable_graph:
             if decode_buffers is None:
@@ -1150,6 +1206,20 @@ class Llama2_(nn.Module):
                 intermediate_output = None
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
+
+        deepstack_spans = None
+        if deepstack_embeds is not None and len(deepstack_embeds) > 0 and x.shape[0] == 1 and embeds_info:
+            imgs = sorted((e for e in embeds_info if e.get("type") == "image"), key=lambda e: e["index"])
+            if imgs:
+                spans = []
+                off = 0
+                for e in imgs:
+                    start = int(e["index"])
+                    size = int(e["size"])
+                    spans.append((start, start + size, off, off + size))
+                    off += size
+                if off == deepstack_embeds[0].shape[0]:
+                    deepstack_spans = spans
 
         prefetch_modules = [(layer, kv.storage) if kv.storage is not None else layer for layer, kv in zip(self.layers, past_key_values)] if fixed_kv else list(self.layers)
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(prefetch_modules, x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None})
@@ -1197,7 +1267,12 @@ class Llama2_(nn.Module):
 
             # DeepStack: add per-layer visual features into the first len() decoder layers at image positions (Qwen3-VL)
             if deepstack_embeds is not None and i < len(deepstack_embeds):
-                x[visual_pos_masks] = x[visual_pos_masks] + deepstack_embeds[i].to(x)
+                ds_i = deepstack_embeds[i].to(x)
+                if deepstack_spans is not None:
+                    for start, end, ds_s, ds_e in deepstack_spans:
+                        x[:, start:end] = x[:, start:end] + ds_i[ds_s:ds_e].unsqueeze(0)
+                else:
+                    x[visual_pos_masks] = x[visual_pos_masks] + ds_i
 
             if i == intermediate_output:
                 intermediate = x.clone()
