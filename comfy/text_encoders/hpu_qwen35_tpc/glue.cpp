@@ -32,6 +32,8 @@ extern "C" const unsigned char qwen_hnd_scale_sum_q_start[], qwen_hnd_scale_sum_
 extern "C" const unsigned char qwen_res_adaln_q_start[], qwen_res_adaln_q_end[];
 extern "C" const unsigned char vae_rmsnorm_silu_bf16_start[], vae_rmsnorm_silu_bf16_end[];
 extern "C" const unsigned char vae_dupup2d_add_bf16_start[], vae_dupup2d_add_bf16_end[];
+extern "C" const unsigned char qwen3vl_qk_norm_rope_start[], qwen3vl_qk_norm_rope_end[];
+extern "C" const unsigned char qwen3vl_sample_step_start[], qwen3vl_sample_step_end[];
 
 static const char* const kGuids[] = {
     "comfy_topk_s1_bmax",
@@ -61,6 +63,8 @@ static const char* const kGuids[] = {
     "comfy_qwen_res_adaln_quant_fp8",
     "comfy_vae_rmsnorm_silu_bf16",
     "comfy_vae_dupup2d_add_bf16",
+    "comfy_qwen3vl_qk_norm_rope_bf16",
+    "comfy_qwen3vl_sample_step_i32",
 };
 static constexpr uint32_t kNumGuids = sizeof(kGuids) / sizeof(kGuids[0]);
 
@@ -176,8 +180,10 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
         if (!prm->store_norm) { o1.maxSizes[0] = o1.minSizes[0] = 1; o1.maxSizes[1] = o1.minSizes[1] = 1; }
         auto& o2 = out->outputTensors[2]->geometry;
         o2 = xg; o2.dataType = DATA_F8_143;
+        if (prm->store_norm == 2) { o2.maxSizes[0] = o2.minSizes[0] = 1; o2.maxSizes[1] = o2.minSizes[1] = 1; }
         auto& o3 = out->outputTensors[3]->geometry;
         o3 = xg; o3.dataType = DATA_F32; o3.maxSizes[0] = o3.minSizes[0] = 1;
+        if (prm->store_norm == 2) { o3.maxSizes[1] = o3.minSizes[1] = 1; }
         return GLUE_SUCCESS;
     }
     if (!std::strcmp(name, "comfy_gated_rmsnorm_quant_fp8")) {
@@ -433,6 +439,31 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
         o0.maxSizes[1] = o0.minSizes[1] = xg.maxSizes[1] * 2;
         o0.maxSizes[2] = o0.minSizes[2] = static_cast<uint64_t>(prm->c_out);
         o0.maxSizes[3] = o0.minSizes[3] = xg.maxSizes[3];
+        return GLUE_SUCCESS;
+    }
+    if (!std::strcmp(name, "comfy_qwen3vl_qk_norm_rope_bf16")) {
+        const auto* prm = static_cast<const Qwen3VlQkNormRopeParams*>(p->nodeParams.nodeParams);
+        const auto& qg = p->inputTensors[0]->geometry;
+        uint64_t rows = qg.maxSizes[1];
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 4; o0.dataType = DATA_BF16;
+        o0.maxSizes[0] = o0.minSizes[0] = 128;
+        o0.maxSizes[1] = o0.minSizes[1] = rows;
+        o0.maxSizes[2] = o0.minSizes[2] = static_cast<uint64_t>(prm->num_heads);
+        o0.maxSizes[3] = o0.minSizes[3] = 1;
+        auto& o1 = out->outputTensors[1]->geometry;
+        o1 = o0;
+        o1.maxSizes[2] = o1.minSizes[2] = static_cast<uint64_t>(prm->num_kv_heads);
+        return GLUE_SUCCESS;
+    }
+    if (!std::strcmp(name, "comfy_qwen3vl_sample_step_i32")) {
+        for (int i = 0; i < 2; ++i) {
+            auto& oi = out->outputTensors[i]->geometry;
+            std::memset(&oi, 0, sizeof(TensorGeometry));
+            oi.dims = 1; oi.dataType = DATA_I32;
+            oi.maxSizes[0] = oi.minSizes[0] = 1;
+        }
         return GLUE_SUCCESS;
     }
     return GLUE_NODE_NOT_FOUND;
@@ -1186,6 +1217,42 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
         out->kernel.paramsNr = 6;
         return copy_elf(out, vae_dupup2d_add_bf16_start, vae_dupup2d_add_bf16_end);
+    }
+    if (!std::strcmp(name, "comfy_qwen3vl_qk_norm_rope_bf16")) {
+        if (p->inputTensorNr != 6 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const Qwen3VlQkNormRopeParams*>(p->nodeParams.nodeParams);
+        const auto& qg = p->inputTensors[0].geometry;
+        if (!prm || qg.dims != 2 || qg.dataType != DATA_BF16)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(prm->num_heads), uint32_t(prm->num_kv_heads),
+            uint32_t(qg.maxSizes[1]), uint32_t(prm->add_one), f2u(prm->eps),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(prm->num_heads + prm->num_kv_heads);
+        out->preferredSplitDim = 0;
+        set_all_required(out, 6, 2);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 5;
+        return copy_elf(out, qwen3vl_qk_norm_rope_start, qwen3vl_qk_norm_rope_end);
+    }
+    if (!std::strcmp(name, "comfy_qwen3vl_sample_step_i32")) {
+        if (p->inputTensorNr != 4 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const Qwen3VlSampleStepParams*>(p->nodeParams.nodeParams);
+        const auto& ti = p->inputTensors[1].geometry;
+        int k = int(ti.maxSizes[0]);
+        if (!prm || k <= 0 || k > 64)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(k), uint32_t(prm->do_sample),
+            f2u(prm->inv_temp), f2u(prm->top_p), f2u(prm->min_p),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = 1;
+        set_all_required(out, 4, 2);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 5;
+        return copy_elf(out, qwen3vl_sample_step_start, qwen3vl_sample_step_end);
     }
     return GLUE_NODE_NOT_FOUND;
 }

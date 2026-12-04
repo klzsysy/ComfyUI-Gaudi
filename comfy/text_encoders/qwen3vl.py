@@ -12,6 +12,7 @@ import comfy.ops
 import comfy.text_encoders.qwen_vl
 from .qwen35 import Qwen35VisionModel, _hpu_vision_dtype
 from .llama import BaseLlama, BaseQwen3, BaseGenerate, Llama2_, Qwen3VL_2BConfig, Qwen3VL_4BConfig, Qwen3VL_8BConfig, Qwen3VL_32BConfig
+from . import hpu_qwen3vl
 
 
 QWEN3VL_VISION = {
@@ -167,6 +168,26 @@ class Qwen3VL(BaseLlama, BaseQwen3, BaseGenerate, torch.nn.Module):
             visual_pos_masks=visual_pos_masks,
             deepstack_embeds=deepstack_embeds,
             **kwargs,
+        )
+
+    def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, initial_tokens=[], execution_dtype=None, min_tokens=0, presence_penalty=0.0, initial_input_ids=None, position_ids=None, deepstack_embeds=None, visual_pos_masks=None, embeds_info=None):
+        result = hpu_qwen3vl.generate_hpu(
+            self, embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
+            top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty, seed=seed,
+            stop_tokens=stop_tokens, initial_tokens=initial_tokens, execution_dtype=execution_dtype,
+            min_tokens=min_tokens, presence_penalty=presence_penalty, initial_input_ids=initial_input_ids,
+            position_ids=position_ids, deepstack_embeds=deepstack_embeds, visual_pos_masks=visual_pos_masks,
+            embeds_info=embeds_info,
+        )
+        if result is not None:
+            return result
+        return super().generate(
+            embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
+            top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty, seed=seed,
+            stop_tokens=stop_tokens, initial_tokens=initial_tokens, execution_dtype=execution_dtype,
+            min_tokens=min_tokens, presence_penalty=presence_penalty, initial_input_ids=initial_input_ids,
+            position_ids=position_ids, deepstack_embeds=deepstack_embeds, visual_pos_masks=visual_pos_masks,
+            embeds_info=embeds_info,
         )
 
 

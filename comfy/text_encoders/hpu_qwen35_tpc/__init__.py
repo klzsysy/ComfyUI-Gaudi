@@ -102,12 +102,9 @@ if available:
     def _fake_rmsnorm_quant(x, res, weight, has_res, add_one, store_norm, eps):
         ox = torch.empty_like(x) if has_res else x.new_empty((1, 1))
         oy = torch.empty_like(x) if store_norm else x.new_empty((1, 1))
-        return (
-            ox,
-            oy,
-            x.new_empty(x.shape, dtype=torch.float8_e4m3fn),
-            x.new_empty((x.shape[0], 1), dtype=torch.float32),
-        )
+        oq = x.new_empty((1, 1), dtype=torch.float8_e4m3fn) if store_norm == 2 else x.new_empty(x.shape, dtype=torch.float8_e4m3fn)
+        os_ = x.new_empty((1, 1), dtype=torch.float32) if store_norm == 2 else x.new_empty((x.shape[0], 1), dtype=torch.float32)
+        return (ox, oy, oq, os_)
 
     @torch.library.register_fake("custom_op::comfy_qwen35_gated_rmsnorm_quant")
     def _fake_gated_rms_quant(out_f32, z, gdn_nw, vh, eps):
@@ -270,6 +267,21 @@ if available:
             x.new_empty((x.shape[0],), dtype=torch.float32),
         )
 
+    @torch.library.register_fake("custom_op::comfy_qwen3vl_qk_norm_rope")
+    def _fake_qwen3vl_qk_norm_rope(q_in, k_in, qn_w, kn_w, rot_tab, pos_i32, num_heads, num_kv_heads, add_one, eps):
+        rows = q_in.shape[0]
+        return (
+            q_in.new_empty((1, num_heads, rows, 128), dtype=torch.bfloat16),
+            q_in.new_empty((1, num_kv_heads, rows, 128), dtype=torch.bfloat16),
+        )
+
+    @torch.library.register_fake("custom_op::comfy_qwen3vl_sample_step")
+    def _fake_qwen3vl_sample_step(top_vals, top_idx, rand_u, pos_in, do_sample, temperature, top_p, min_p):
+        return (
+            pos_in.new_empty((1,), dtype=torch.int32),
+            pos_in.new_empty((1,), dtype=torch.int32),
+        )
+
 
 def topk(logits, pen_mask, anc_toks, k, has_pen, pres_pen, rep_pen):
     bmax = torch.ops.custom_op.comfy_qwen35_topk_s1(logits, pen_mask, anc_toks, has_pen, pres_pen, rep_pen)
@@ -384,3 +396,15 @@ def qwen_hnd_scale_sum_quant(attn, scales, sum_in):
 
 def qwen_res_adaln_quant(x, res, gate, scale_p1, has_res, eps):
     return torch.ops.custom_op.comfy_qwen_res_adaln_quant(x, res, gate, scale_p1, has_res, eps)
+
+
+def qwen3vl_qk_norm_rope(q_in, k_in, qn_w, kn_w, rot_tab, pos_i32, num_heads, num_kv_heads, add_one, eps):
+    return torch.ops.custom_op.comfy_qwen3vl_qk_norm_rope(
+        q_in, k_in, qn_w, kn_w, rot_tab, pos_i32, num_heads, num_kv_heads, add_one, eps,
+    )
+
+
+def qwen3vl_sample_step(top_vals, top_idx, rand_u, pos_in, do_sample, temperature, top_p, min_p):
+    return torch.ops.custom_op.comfy_qwen3vl_sample_step(
+        top_vals, top_idx, rand_u, pos_in, do_sample, temperature, top_p, min_p,
+    )
