@@ -113,11 +113,13 @@ static habana::PartialOutputMetaDataVector meta_rmsnorm_quant(const at::Stack& s
     int64_t store_norm = s.at(5).toInt();
     std::vector<int64_t> ox_shape = has_res ? x.sizes().vec() : std::vector<int64_t>{1, 1};
     std::vector<int64_t> oy_shape = store_norm ? x.sizes().vec() : std::vector<int64_t>{1, 1};
+    std::vector<int64_t> oq_shape = (store_norm == 2) ? std::vector<int64_t>{1, 1} : x.sizes().vec();
+    std::vector<int64_t> os_shape = (store_norm == 2) ? std::vector<int64_t>{1, 1} : std::vector<int64_t>{x.size(0), 1};
     return {
         {at::kBFloat16, ox_shape},
         {at::kBFloat16, oy_shape},
-        {at::kFloat8_e4m3fn, x.sizes().vec()},
-        {at::kFloat, {x.size(0), 1}},
+        {at::kFloat8_e4m3fn, oq_shape},
+        {at::kFloat, os_shape},
     };
 }
 static std::shared_ptr<void> fill_rmsnorm_quant(const at::Stack& s, size_t& size) {
@@ -510,6 +512,56 @@ static std::tuple<at::Tensor, at::Tensor, at::Tensor> exec_qwen_res_adaln_q(
     return {r[0], r[1], r[2]};
 }
 
+static habana::PartialOutputMetaDataVector meta_qwen3vl_qk_norm_rope(const at::Stack& s) {
+    auto q = s.at(0).toTensor();
+    int64_t rows = q.size(0);
+    int64_t nh = s.at(6).toInt();
+    int64_t nkvh = s.at(7).toInt();
+    return {
+        {at::kBFloat16, {1, nh, rows, 128}},
+        {at::kBFloat16, {1, nkvh, rows, 128}},
+    };
+}
+static std::shared_ptr<void> fill_qwen3vl_qk_norm_rope(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(Qwen3VlQkNormRopeParams);
+    params->num_heads = static_cast<int32_t>(s.at(6).toInt());
+    params->num_kv_heads = static_cast<int32_t>(s.at(7).toInt());
+    params->add_one = static_cast<int32_t>(s.at(8).toInt());
+    params->eps = static_cast<float>(s.at(9).toDouble());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_qwen3vl_qk_norm_rope(
+    const at::Tensor& q_in, const at::Tensor& k_in, const at::Tensor& qn_w, const at::Tensor& kn_w,
+    const at::Tensor& rot_tab, const at::Tensor& pos_i32,
+    int64_t num_heads, int64_t num_kv_heads, int64_t add_one, double eps) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::comfy_qwen3vl_qk_norm_rope");
+    auto r = op.execute({q_in, k_in, qn_w, kn_w, rot_tab, pos_i32, num_heads, num_kv_heads, add_one, eps});
+    return {r[0], r[1]};
+}
+
+static habana::PartialOutputMetaDataVector meta_qwen3vl_sample_step(const at::Stack& s) {
+    return {
+        {at::kInt, {1}},
+        {at::kInt, {1}},
+    };
+}
+static std::shared_ptr<void> fill_qwen3vl_sample_step(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(Qwen3VlSampleStepParams);
+    params->do_sample = static_cast<int32_t>(s.at(4).toInt());
+    double temp = s.at(5).toDouble();
+    params->inv_temp = static_cast<float>(temp != 0.0 ? 1.0 / temp : 1.0);
+    params->top_p = static_cast<float>(s.at(6).toDouble());
+    params->min_p = static_cast<float>(s.at(7).toDouble());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_qwen3vl_sample_step(
+    const at::Tensor& top_vals, const at::Tensor& top_idx, const at::Tensor& rand_u, const at::Tensor& pos_in,
+    int64_t do_sample, double temperature, double top_p, double min_p) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::comfy_qwen3vl_sample_step");
+    auto r = op.execute({top_vals, top_idx, rand_u, pos_in, do_sample, temperature, top_p, min_p});
+    return {r[0], r[1]};
+}
+
 TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
     lib.def("comfy_qwen35_topk_s1(Tensor logits, Tensor pen_mask, Tensor anc_toks, int has_pen, float pres_pen, float rep_pen) -> Tensor");
     habana::custom_op::registerUserCustomOp("custom_op::comfy_qwen35_topk_s1", "comfy_topk_s1_bmax", meta_topk_s1, fill_topk_s1);
@@ -588,6 +640,12 @@ TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
 
     lib.def("comfy_qwen_res_adaln_quant(Tensor x, Tensor res, Tensor gate, Tensor scale_p1, int has_res, float eps) -> (Tensor, Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::comfy_qwen_res_adaln_quant", "comfy_qwen_res_adaln_quant_fp8", meta_qwen_res_adaln_q, fill_qwen_res_adaln_q);
+
+    lib.def("comfy_qwen3vl_qk_norm_rope(Tensor q_in, Tensor k_in, Tensor qn_w, Tensor kn_w, Tensor rot_tab, Tensor pos_i32, int num_heads, int num_kv_heads, int add_one, float eps) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::comfy_qwen3vl_qk_norm_rope", "comfy_qwen3vl_qk_norm_rope_bf16", meta_qwen3vl_qk_norm_rope, fill_qwen3vl_qk_norm_rope);
+
+    lib.def("comfy_qwen3vl_sample_step(Tensor top_vals, Tensor top_idx, Tensor rand_u, Tensor pos_in, int do_sample, float temperature, float top_p, float min_p) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::comfy_qwen3vl_sample_step", "comfy_qwen3vl_sample_step_i32", meta_qwen3vl_sample_step, fill_qwen3vl_sample_step);
 }
 
 TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
@@ -617,4 +675,6 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
     lib.impl("comfy_qwen_v_quant_fp8", exec_qwen_v_quant_fp8);
     lib.impl("comfy_qwen_hnd_scale_sum_quant", exec_qwen_hnd_scale_sum_q);
     lib.impl("comfy_qwen_res_adaln_quant", exec_qwen_res_adaln_q);
+    lib.impl("comfy_qwen3vl_qk_norm_rope", exec_qwen3vl_qk_norm_rope);
+    lib.impl("comfy_qwen3vl_sample_step", exec_qwen3vl_sample_step);
 }

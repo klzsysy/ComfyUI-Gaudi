@@ -1,4 +1,5 @@
 // Fused optional residual-add + RMSNorm + optional BF16 normed output + per-row dynamic FP8 E4M3 quantization.
+// store_norm == 0: FP8 output only; store_norm == 1: BF16 + FP8 output; store_norm == 2: BF16 output only (skip FP8).
 // Supports dim % 256 == 0 and dim <= 4096 (32 bfloat128 = 8 KiB VLM).
 __local__ bfloat128 row_vlm[32];
 
@@ -29,15 +30,37 @@ void main(tensor x, tensor res, tensor weight,
         float64 sum_sq = v_f32_reduce_nolut_add(sq0 + sq1);
         float64 rstd = rsqrt_f32(sum_sq * inv_dim + eps);
 
+        if (store_norm == 2) {
+            for (int j = 0; j < n128; ++j) {
+                float128 xf = v_convert_bf16_to_f32_all_b(row_vlm[j], 0, (float128){0}, 1, 0);
+                bfloat128 wb = v_bf16_ld_tnsr_b((int5){j * 128, 0, 0, 0, 0}, weight);
+                bfloat128 yb;
+                if (add_one) {
+                    bfloat128 nb = v_convert_f32_to_bf16_all_b((float128){xf.v1 * rstd, xf.v2 * rstd}, SW_RHNE, (bfloat128){0}, 1, 0);
+                    wb = v_bf16_add_b(wb, (bfloat)1.0f, 0, wb, 1, 0);
+                    yb = v_bf16_mul_b(nb, wb, 0, nb, 1, 0);
+                } else {
+                    float128 wf = v_convert_bf16_to_f32_all_b(wb, 0, (float128){0}, 1, 0);
+                    yb = v_convert_f32_to_bf16_all_b((float128){xf.v1 * rstd * wf.v1, xf.v2 * rstd * wf.v2}, SW_RHNE, (bfloat128){0}, 1, 0);
+                }
+                v_bf16_st_tnsr((int5){j * 128, r, 0, 0, 0}, out_y, yb);
+            }
+            continue;
+        }
+
         float64 amax0 = 0.0f, amax1 = 0.0f;
         for (int j = 0; j < n128; ++j) {
             float128 xf = v_convert_bf16_to_f32_all_b(row_vlm[j], 0, (float128){0}, 1, 0);
-            bfloat128 nb = v_convert_f32_to_bf16_all_b((float128){xf.v1 * rstd, xf.v2 * rstd}, SW_RHNE, (bfloat128){0}, 1, 0);
             bfloat128 wb = v_bf16_ld_tnsr_b((int5){j * 128, 0, 0, 0, 0}, weight);
+            bfloat128 yb;
             if (add_one) {
+                bfloat128 nb = v_convert_f32_to_bf16_all_b((float128){xf.v1 * rstd, xf.v2 * rstd}, SW_RHNE, (bfloat128){0}, 1, 0);
                 wb = v_bf16_add_b(wb, (bfloat)1.0f, 0, wb, 1, 0);
+                yb = v_bf16_mul_b(nb, wb, 0, nb, 1, 0);
+            } else {
+                float128 wf = v_convert_bf16_to_f32_all_b(wb, 0, (float128){0}, 1, 0);
+                yb = v_convert_f32_to_bf16_all_b((float128){xf.v1 * rstd * wf.v1, xf.v2 * rstd * wf.v2}, SW_RHNE, (bfloat128){0}, 1, 0);
             }
-            bfloat128 yb = v_bf16_mul_b(nb, wb, 0, nb, 1, 0);
             if (store_norm) {
                 v_bf16_st_tnsr((int5){j * 128, r, 0, 0, 0}, out_y, yb);
             }

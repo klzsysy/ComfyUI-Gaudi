@@ -45,6 +45,8 @@ KERNELS = (
     ("qwen_res_adaln_q", "qwen_res_adaln_quant.c"),
     ("vae_rmsnorm_silu_bf16", "vae_rmsnorm_silu_bf16.c"),
     ("vae_dupup2d_add_bf16", "vae_dupup2d_add_bf16.c"),
+    ("qwen3vl_qk_norm_rope", "qwen3vl_qk_norm_rope.c"),
+    ("qwen3vl_sample_step", "qwen3vl_sample_step.c"),
 )
 
 EXTRA_SOURCES = ("params.h", "glue.cpp", "bridge.cpp")

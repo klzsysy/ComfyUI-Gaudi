@@ -738,9 +738,20 @@ class Attention(nn.Module):
         else:
             qkv = self.combined_qkv.forward(hidden_states)
             if qkv is NotImplemented:
-                xq = self.q_proj(hidden_states)
-                xk = self.k_proj(hidden_states)
-                xv = self.v_proj(hidden_states)
+                if (comfy.ops.hpu_fp8_quantized_linear_ready(self.q_proj, hidden_states)
+                        and comfy.ops.hpu_fp8_quantized_linear_ready(self.k_proj, hidden_states)
+                        and comfy.ops.hpu_fp8_quantized_linear_ready(self.v_proj, hidden_states)):
+                    flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+                    scale = flat.abs().amax(-1, keepdim=True).float().clamp_min(1e-12) / 240.0
+                    q_flat = torch.ops.hpu.cast_to_fp8_v2(flat, scale.reciprocal(), False, False, torch.float8_e4m3fn)[0]
+                    scale_1d = scale.squeeze(-1)
+                    xq = comfy.ops.hpu_fp8_linear_prequant(self.q_proj, hidden_states, q_flat, scale_1d)
+                    xk = comfy.ops.hpu_fp8_linear_prequant(self.k_proj, hidden_states, q_flat, scale_1d)
+                    xv = comfy.ops.hpu_fp8_linear_prequant(self.v_proj, hidden_states, q_flat, scale_1d)
+                else:
+                    xq = self.q_proj(hidden_states)
+                    xk = self.k_proj(hidden_states)
+                    xv = self.v_proj(hidden_states)
             else:
                 xq, xk, xv = qkv.split((self.inner_size, self.kv_size, self.kv_size), dim=-1)
 
@@ -791,10 +802,11 @@ class Attention(nn.Module):
             if len(past_key_value) > 0:
                 past_key, past_value, index = past_key_value
                 if past_key.shape[2] >= (index + num_tokens):
-                    past_key[:, :, index:index + xk.shape[2]] = xk
-                    past_value[:, :, index:index + xv.shape[2]] = xv
-                    xk = past_key[:, :, :index + xk.shape[2]]
-                    xv = past_value[:, :, :index + xv.shape[2]]
+                    past_key[:, :, index:index + num_tokens] = xk
+                    past_value[:, :, index:index + num_tokens] = xv
+                    if index > 0:
+                        xk = past_key[:, :, :index + num_tokens]
+                        xv = past_value[:, :, :index + num_tokens]
                     present_key_value = (past_key, past_value, index + num_tokens)
                 else:
                     xk = torch.cat((past_key[:, :, :index], xk), dim=2)
@@ -845,6 +857,15 @@ class MLP(nn.Module):
             return self.down_proj(self.activation(gate) * up)
         if norm is not None:
             x = norm(x)
+        if (comfy.ops.hpu_fp8_quantized_linear_ready(self.gate_proj, x)
+                and comfy.ops.hpu_fp8_quantized_linear_ready(self.up_proj, x)):
+            flat = x.reshape(-1, x.shape[-1])
+            scale = flat.abs().amax(-1, keepdim=True).float().clamp_min(1e-12) / 240.0
+            q_flat = torch.ops.hpu.cast_to_fp8_v2(flat, scale.reciprocal(), False, False, torch.float8_e4m3fn)[0]
+            scale_1d = scale.squeeze(-1)
+            gate = comfy.ops.hpu_fp8_linear_prequant(self.gate_proj, x, q_flat, scale_1d)
+            up = comfy.ops.hpu_fp8_linear_prequant(self.up_proj, x, q_flat, scale_1d)
+            return self.down_proj(self.activation(gate) * up)
         return self.down_proj(self.activation(self.gate_proj(x)) * self.up_proj(x))
 
 class TransformerBlock(nn.Module):
@@ -1053,7 +1074,7 @@ class Llama2_(nn.Module):
         hpu_bf16_encode = (
             x.device.type == "hpu"
             and x.dtype == torch.bfloat16
-            and past_key_values is None
+            and past_len == 0
             and self.config.transformer_type == "llama"
             and not comfy.model_management.in_training
             and not torch.is_grad_enabled()

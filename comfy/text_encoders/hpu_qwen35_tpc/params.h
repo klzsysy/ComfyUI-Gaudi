@@ -106,3 +106,17 @@ struct QwenResAdalnParams {
     int32_t has_res;
     float eps;
 };
+
+struct Qwen3VlQkNormRopeParams {
+    int32_t num_heads;
+    int32_t num_kv_heads;
+    int32_t add_one;
+    float eps;
+};
+
+struct Qwen3VlSampleStepParams {
+    int32_t do_sample;
+    float inv_temp;
+    float top_p;
+    float min_p;
+};
