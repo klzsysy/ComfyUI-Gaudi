@@ -47,6 +47,7 @@ struct RMWPlan {
     std::vector<synLaunchTensorInfo> launch_info;
     uint64_t workspace = 0;
     unsigned group_heads = 1;
+    unsigned gqa_ratio = 1;
     uint64_t head_strides[6] = {};
 
     ~RMWPlan() {
@@ -777,12 +778,14 @@ extern "C" void* build_rmw_bf16_expmax_plan(unsigned queries, unsigned keys, uns
     }
 }
 
-extern "C" void* build_rmw_qwen_fp8_expmax_plan(unsigned queries, unsigned keys, unsigned k_head_stride_elems,
-                                                unsigned valid_keys, unsigned group_heads, unsigned tile,
-                                                unsigned slots, unsigned p_slots, const char* recipe_name) {
+extern "C" void* build_rmw_gqa_fp8_expmax_plan(unsigned queries, unsigned keys, unsigned k_head_stride_elems,
+                                               unsigned valid_keys, unsigned group_heads, unsigned gqa_ratio,
+                                               unsigned tile, unsigned slots, unsigned p_slots, const char* recipe_name) {
     try {
         if (!queries || !keys || k_head_stride_elems < keys || !valid_keys || valid_keys > keys
-            || (keys % 256) != 0 || !group_heads || !tile || !slots || !p_slots) {
+            || (keys % 256) != 0 || !group_heads || !gqa_ratio
+            || ((group_heads % gqa_ratio) != 0 && (gqa_ratio % group_heads) != 0)
+            || !tile || !slots || !p_slots) {
             return nullptr;
         }
         const uint64_t score_bytes = ((uint64_t)keys * tile * 2 + 255ULL) & ~255ULL;
@@ -790,9 +793,11 @@ extern "C" void* build_rmw_qwen_fp8_expmax_plan(unsigned queries, unsigned keys,
         const uint64_t k_head_stride_bytes = (uint64_t)k_head_stride_elems * 128ULL * 2ULL;
         const uint64_t v_head_stride_bytes = (uint64_t)k_head_stride_elems * 128ULL * 1ULL;
         const uint64_t stat_stride = ((uint64_t)queries * 4 + 127ULL) & ~127ULL;
+        const unsigned group_kv_heads = std::max(1u, group_heads / gqa_ratio);
 
         auto plan = std::make_unique<RMWPlan>();
         plan->group_heads = group_heads;
+        plan->gqa_ratio = gqa_ratio;
         plan->head_strides[0] = (uint64_t)queries * 128 * 2;
         plan->head_strides[1] = k_head_stride_bytes;
         plan->head_strides[2] = v_head_stride_bytes;
@@ -816,14 +821,16 @@ extern "C" void* build_rmw_qwen_fp8_expmax_plan(unsigned queries, unsigned keys,
         synTensor q_full = make_persistent(*plan, "q", 0, 0, 2, 128, queries * group_heads, 1, syn_type_bf16, io[0]);
         synTensor o_full = make_persistent(*plan, "o", 3, 0, 2, 128, queries * group_heads, 1, syn_type_bf16, io[3]);
 
-        // Bind per-head K (BF16) and V (FP8) at strided offsets so multi-block K Flash-RMW runs zero-copy.
-        std::vector<synTensor> k_heads(group_heads), v_heads(group_heads);
+        // Bind per-KV-head K (BF16) and V (FP8) at strided offsets with zero KV duplication.
+        std::vector<synTensor> k_heads(group_kv_heads), v_heads(group_kv_heads);
+        for (unsigned kh = 0; kh < group_kv_heads; ++kh) {
+            k_heads[kh] = make_persistent(*plan, "k_h" + std::to_string(kh), 1, kh * k_head_stride_bytes,
+                                          2, 128, keys, 1, syn_type_bf16, io[1]);
+            v_heads[kh] = make_persistent(*plan, "v_h" + std::to_string(kh), 2, kh * v_head_stride_bytes,
+                                          2, 128, keys, 1, syn_type_fp8_143, io[2]);
+        }
         std::vector<synTensor> sum_heads(group_heads), max_heads(group_heads);
         for (unsigned h = 0; h < group_heads; ++h) {
-            k_heads[h] = make_persistent(*plan, "k_h" + std::to_string(h), 1, h * k_head_stride_bytes,
-                                         2, 128, keys, 1, syn_type_bf16, io[1]);
-            v_heads[h] = make_persistent(*plan, "v_h" + std::to_string(h), 2, h * v_head_stride_bytes,
-                                         2, 128, keys, 1, syn_type_fp8_143, io[2]);
             sum_heads[h] = make_persistent(*plan, "sum_h" + std::to_string(h), 4, h * stat_stride,
                                            1, queries, 1, 1, syn_type_float, io[4]);
             max_heads[h] = make_persistent(*plan, "max_h" + std::to_string(h), 5, h * stat_stride,
@@ -887,16 +894,18 @@ extern "C" void* build_rmw_qwen_fp8_expmax_plan(unsigned queries, unsigned keys,
         MossExpMaxParams em_params{static_cast<int32_t>(valid_keys)};
         std::vector<synNodeId> qk_ids(nops), em_ids(nops), av_ids(nops);
         auto emit_qk = [&](unsigned i) {
-            synTensor qk_in[] = {q_tiles[i], k_heads[op_head[i]]};
+            const unsigned kvh = op_head[i] / gqa_ratio;
+            synTensor qk_in[] = {q_tiles[i], k_heads[kvh]};
             check(synNodeCreateWithId(plan->graph, qk_in, &s_t[i], 2, 1, &qk_params, sizeof(qk_params),
                                       "gemm", ("qk" + std::to_string(i)).c_str(), &qk_ids[i], nullptr, nullptr), "qk");
         };
         auto emit_sp = [&](unsigned i) {
+            const unsigned kvh = op_head[i] / gqa_ratio;
             synTensor em_out[] = {p_t[i], sum_tiles[i], max_tiles[i]};
             check(synNodeCreateWithId(plan->graph, &s_t[i], em_out, 1, 3, &em_params, sizeof(em_params),
                                       "comfy_qwen_expmax_fp8", ("qwen_expmax_fp8_" + std::to_string(i)).c_str(),
                                       &em_ids[i], nullptr, nullptr), "em");
-            synTensor av_in[] = {p_t[i], v_heads[op_head[i]]};
+            synTensor av_in[] = {p_t[i], v_heads[kvh]};
             check(synNodeCreateWithId(plan->graph, av_in, &o_tiles[i], 2, 1, &av_params, sizeof(av_params),
                                       "gemm", ("av" + std::to_string(i)).c_str(), &av_ids[i], nullptr, nullptr), "av");
         };
@@ -951,6 +960,14 @@ extern "C" void* build_rmw_qwen_fp8_expmax_plan(unsigned queries, unsigned keys,
     }
 }
 
+extern "C" void* build_rmw_qwen_fp8_expmax_plan(unsigned queries, unsigned keys, unsigned k_head_stride_elems,
+                                                unsigned valid_keys, unsigned group_heads, unsigned tile,
+                                                unsigned slots, unsigned p_slots, const char* recipe_name) {
+    return build_rmw_gqa_fp8_expmax_plan(
+        queries, keys, k_head_stride_elems, valid_keys, group_heads, 1, tile, slots, p_slots, recipe_name
+    );
+}
+
 extern "C" uint64_t rmw_plan_workspace_bytes(void* handle) {
     return static_cast<RMWPlan*>(handle)->workspace;
 }
@@ -963,7 +980,8 @@ extern "C" int launch_rmw_plan(void* handle, void* stream, const uint64_t* base_
     for (unsigned h = 0; h < total_heads; h += plan.group_heads) {
         for (size_t i = 0; i < n; ++i) {
             const auto& b = plan.bindings[i];
-            info[i].pTensorAddress = base_addresses[b.buffer] + b.offset + (uint64_t)h * plan.head_strides[b.buffer];
+            const uint64_t h_idx = (b.buffer == 1 || b.buffer == 2) ? (uint64_t)(h / plan.gqa_ratio) : (uint64_t)h;
+            info[i].pTensorAddress = base_addresses[b.buffer] + b.offset + h_idx * plan.head_strides[b.buffer];
         }
         synStatus st = synLaunch(static_cast<synStreamHandle>(stream), info, n, workspace, plan.recipe, 0);
         if (st != synSuccess) return static_cast<int>(st);
@@ -1095,6 +1113,10 @@ def _load_rmw_library():
         C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_char_p
     ]
     lib.build_rmw_qwen_fp8_expmax_plan.restype = C.c_void_p
+    lib.build_rmw_gqa_fp8_expmax_plan.argtypes = [
+        C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_char_p
+    ]
+    lib.build_rmw_gqa_fp8_expmax_plan.restype = C.c_void_p
     lib.rmw_plan_workspace_bytes.argtypes = [C.c_void_p]
     lib.rmw_plan_workspace_bytes.restype = C.c_uint64
     lib.launch_rmw_plan.argtypes = [
@@ -2000,6 +2022,257 @@ def rmw_qwen_fp8_expmax_attention_prepared(
     return res
 
 
+_GQA_FP8_EXPMAX_MAX_K_BLK = _QWEN_FP8_EXPMAX_MAX_K_BLK
+_GQA_FP8_EXPMAX_MAX_TILE = 768
+
+
+def rmw_gqa_fp8_expmax_layout(
+    kv_len: int, max_k_blk: int | None = None
+) -> tuple[int, int, tuple[tuple[int, int, int], ...]]:
+    """Compute zero-copy K-block layout for native GQA FP8 P*V RMW SRAM attention."""
+    if kv_len <= 0:
+        raise ValueError(f"kv_len must be positive, got {kv_len}")
+    limit = int(max_k_blk) if max_k_blk is not None else _GQA_FP8_EXPMAX_MAX_K_BLK
+    if limit < 256:
+        raise ValueError(f"max_k_blk must be >= 256, got {limit}")
+    num_blocks = max(1, (kv_len + limit - 1) // limit)
+    k_blk = (((kv_len + num_blocks - 1) // num_blocks + 255) // 256) * 256
+    blocks = []
+    offset = 0
+    for _ in range(num_blocks):
+        if offset >= kv_len:
+            break
+        end = min(kv_len, offset + k_blk)
+        valid_b = end - offset
+        kb_pad = max(256, ((valid_b + 255) // 256) * 256)
+        blocks.append((offset, valid_b, kb_pad))
+        offset += kb_pad
+    return len(blocks), offset, tuple(blocks)
+
+
+def _rmw_gqa_fp8_expmax_tile(
+    queries: int, kb_pad: int, slots: int = 2, max_tile: int | None = None
+) -> int | None:
+    if queries <= 0 or kb_pad <= 0 or (kb_pad % 256) != 0:
+        return None
+    cap = int(max_tile) if max_tile is not None else _GQA_FP8_EXPMAX_MAX_TILE
+    max_fit = (16 * 1024 * 1024) // (slots * kb_pad * 2)
+    if max_fit >= cap:
+        tile = min(cap, queries)
+    else:
+        tile = min((max_fit // 24) * 24, queries)
+    if tile <= 0:
+        return None
+    while tile > 24 and slots * (((kb_pad * tile * 2) + 255) & ~255) > 16 * 1024 * 1024:
+        tile -= 24
+    if slots * (((kb_pad * tile * 2) + 255) & ~255) > 16 * 1024 * 1024:
+        return None
+    return tile
+
+
+def rmw_gqa_fp8_expmax_supported(queries: int, keys: int, heads: int = 48, kv_heads: int = 12) -> bool:
+    if queries <= 0 or keys <= 0 or heads <= 0 or kv_heads <= 0 or (heads % kv_heads) != 0:
+        return False
+    _, _, blocks = rmw_gqa_fp8_expmax_layout(keys)
+    return all(_rmw_gqa_fp8_expmax_tile(queries, kb_pad) is not None for _, _, kb_pad in blocks)
+
+
+class _RMWGQAFP8ExpMaxRuntime:
+    def __init__(self, slots: int = 2, p_slots: int = 4, max_plans: int = 48):
+        from habana_frameworks.torch.utils import _debug_eager_C
+        from habana_frameworks.torch.utils.experimental import _compute_stream, _data_ptr
+
+        self._debug_eager_C = _debug_eager_C
+        self._compute_stream = _compute_stream
+        self._data_ptr = _data_ptr
+        self.lib = _load_rmw_library()
+        self.slots = slots
+        self.p_slots = p_slots
+        self.max_plans = max_plans
+        self.plans: OrderedDict[tuple, int] = OrderedDict()
+        self.ws: torch.Tensor | None = None
+        self.last_workspace: int = 0
+        self.last_num_blocks: int = 0
+        self._inflight = _InflightTracker(self.lib, max_inflight=2)
+
+    def _address(self, tensor: torch.Tensor) -> int:
+        return self._data_ptr(tensor) + tensor.storage_offset() * tensor.element_size()
+
+    def _ensure_ws(self, ws_bytes: int, device):
+        needed = max(256, int(ws_bytes))
+        if self.ws is None or self.ws.numel() < needed or self.ws.device != device:
+            self.ws = torch.empty(needed, dtype=torch.uint8, device=device)
+
+    @staticmethod
+    def _group_heads(heads: int, gqa_ratio: int, queries: int, tile: int) -> int:
+        tph = (queries + tile - 1) // tile
+        candidates = (12, 8, 6, 4, 3, 2, 1)
+        for gh in candidates:
+            if (heads % gh) != 0:
+                continue
+            if (gh % gqa_ratio) != 0 and (gqa_ratio % gh) != 0:
+                continue
+            if gh * tph <= 84:
+                return gh
+        return 1
+
+    def get_plan(
+        self,
+        queries: int,
+        kb_pad: int,
+        k_head_stride_elems: int,
+        valid_keys: int,
+        heads: int,
+        gqa_ratio: int,
+        max_tile: int | None = None,
+        group_heads: int | None = None,
+    ):
+        tile = _rmw_gqa_fp8_expmax_tile(queries, kb_pad, self.slots, max_tile=max_tile)
+        if tile is None:
+            return None
+        if group_heads is not None:
+            gh = int(group_heads)
+            if (heads % gh) != 0 or ((gh % gqa_ratio) != 0 and (gqa_ratio % gh) != 0):
+                return None
+        else:
+            gh = self._group_heads(heads, gqa_ratio, queries, tile)
+        key = (queries, kb_pad, k_head_stride_elems, valid_keys, gh, gqa_ratio, tile)
+        plan = self.plans.get(key)
+        if plan is not None:
+            self.plans.move_to_end(key)
+            return plan
+        name = (
+            f"comfy_rmw_gqa_fp8_em_q{queries}_k{kb_pad}_ks{k_head_stride_elems}"
+            f"_v{valid_keys}_g{gh}_r{gqa_ratio}_s{self.slots}_p{self.p_slots}_t{tile}"
+        )
+        plan = self.lib.build_rmw_gqa_fp8_expmax_plan(
+            queries, kb_pad, k_head_stride_elems, valid_keys, gh, gqa_ratio, tile,
+            self.slots, self.p_slots, name.encode("utf-8"),
+        )
+        if not plan:
+            return None
+        while len(self.plans) >= self.max_plans:
+            _, evicted = self.plans.popitem(last=False)
+            self._inflight.drain()
+            torch.hpu.synchronize()
+            self.lib.destroy_rmw_plan(evicted)
+        self.plans[key] = plan
+        return plan
+
+    def execute_prepared(
+        self,
+        qh: torch.Tensor,
+        kh: torch.Tensor,
+        vh_fp8: torch.Tensor,
+        valid_kv: int,
+        max_k_blk: int | None = None,
+        max_tile: int | None = None,
+        group_heads: int | None = None,
+    ) -> tuple | None:
+        heads, queries, head_dim = qh.shape
+        kv_heads, total_k_pad, k_dim = kh.shape
+        if (
+            head_dim != 128
+            or k_dim != 128
+            or heads <= 0
+            or kv_heads <= 0
+            or (heads % kv_heads) != 0
+            or vh_fp8.shape != kh.shape
+            or vh_fp8.dtype != torch.float8_e4m3fn
+        ):
+            return None
+        gqa_ratio = heads // kv_heads
+        num_blocks, expected_k_pad, blocks = rmw_gqa_fp8_expmax_layout(int(valid_kv), max_k_blk=max_k_blk)
+        if total_k_pad < expected_k_pad:
+            return None
+        plans = []
+        max_ws = 256
+        for offset_rows, valid_b, kb_pad in blocks:
+            plan = self.get_plan(
+                queries, kb_pad, total_k_pad, valid_b, heads, gqa_ratio,
+                max_tile=max_tile, group_heads=group_heads,
+            )
+            if plan is None:
+                return None
+            max_ws = max(max_ws, int(self.lib.rmw_plan_workspace_bytes(plan)))
+            plans.append((plan, offset_rows))
+
+        self.last_workspace = max_ws
+        self.last_num_blocks = num_blocks
+        self._ensure_ws(max_ws, qh.device)
+
+        dev_id = int(qh.device.index or 0)
+        stat_stride = ((queries + 31) // 32) * 32
+        base_q = self._address(qh)
+        base_k = self._address(kh)
+        base_v = self._address(vh_fp8)
+        ws_addr = self._address(self.ws)
+
+        def launch_block(plan, offset_rows: int):
+            self._inflight.wait_for_slot()
+            out_b = torch.empty((heads, queries, 128), dtype=torch.bfloat16, device=qh.device)
+            sum_b = torch.empty((heads, stat_stride), dtype=torch.float32, device=qh.device)
+            max_b = torch.empty((heads, stat_stride), dtype=torch.float32, device=qh.device)
+            self._debug_eager_C.join_pending_pipeline_threads()
+            stream = self._compute_stream()
+            k_byte_off = offset_rows * 128 * 2
+            v_byte_off = offset_rows * 128 * 1
+            ptrs = (C.c_uint64 * 6)(
+                base_q,
+                base_k + k_byte_off,
+                base_v + v_byte_off,
+                self._address(out_b),
+                self._address(sum_b),
+                self._address(max_b),
+            )
+            st = self.lib.launch_rmw_plan(plan, stream, ptrs, ws_addr, heads)
+            if st != 0:
+                raise RuntimeError(f"launch_rmw_gqa_fp8_expmax_plan failed with synStatus={st}")
+            self._inflight.track(stream, dev_id, (qh, kh, vh_fp8, out_b, sum_b, max_b, self.ws))
+            return out_b, sum_b, max_b
+
+        if num_blocks == 1:
+            o0, s0, _ = launch_block(plans[0][0], plans[0][1])
+            return (o0, s0)
+
+        o_acc, s_acc, m_acc = launch_block(plans[0][0], plans[0][1])
+        if num_blocks == 2:
+            o1, s1, m1 = launch_block(plans[1][0], plans[1][1])
+            return (o_acc, s_acc, m_acc, o1, s1, m1)
+
+        merge_pair = _compiled_bf16_merge_pair()
+        for plan, offset_rows in plans[1:-1]:
+            ob, sb, mb = launch_block(plan, offset_rows)
+            o_acc, s_acc, m_acc = merge_pair(o_acc, s_acc, m_acc, ob, sb, mb)
+        o_last, s_last, m_last = launch_block(plans[-1][0], plans[-1][1])
+        return (o_acc, s_acc, m_acc, o_last, s_last, m_last)
+
+
+@lru_cache(maxsize=1)
+def _gqa_fp8_expmax_runtime() -> _RMWGQAFP8ExpMaxRuntime:
+    return _RMWGQAFP8ExpMaxRuntime()
+
+
+@torch._dynamo.disable
+def rmw_gqa_fp8_expmax_attention_prepared(
+    qh: torch.Tensor,
+    kh: torch.Tensor,
+    vh_fp8: torch.Tensor,
+    valid_kv: int,
+    max_k_blk: int | None = None,
+    max_tile: int | None = None,
+    group_heads: int | None = None,
+) -> tuple:
+    res = _gqa_fp8_expmax_runtime().execute_prepared(
+        qh, kh, vh_fp8, valid_kv, max_k_blk=max_k_blk, max_tile=max_tile, group_heads=group_heads
+    )
+    if res is None:
+        raise RuntimeError(
+            f"RMW GQA FP8 expmax attention plan unavailable for shapes q={tuple(qh.shape)} k={tuple(kh.shape)} valid={valid_kv}"
+        )
+    return res
+
+
 def release_inflight():
     if _runtime.cache_info().currsize:
         _runtime()._inflight.drain()
@@ -2009,3 +2282,5 @@ def release_inflight():
         _bf16_expmax_runtime()._inflight.drain()
     if _qwen_fp8_expmax_runtime.cache_info().currsize:
         _qwen_fp8_expmax_runtime()._inflight.drain()
+    if _gqa_fp8_expmax_runtime.cache_info().currsize:
+        _gqa_fp8_expmax_runtime()._inflight.drain()
