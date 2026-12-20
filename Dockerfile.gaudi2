@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: GPL-3.0
+# Intel Gaudi2 (Habana 1.24.2 + PyTorch 2.13.0) image for ComfyUI-Gaudi
+# with 33 precompiled Gaudi2 TPC-C kernels (Qwen3.5 PE/MTP, Qwen3-VL,
+# Qwen-Image 2.1 BF16/FP8 DiT, MOSS FP8 DiT, Wan 2.2 VAE, and Krea2 FP8 DiT).
+#
+# Build example:
+#   docker build -f Dockerfile.gaudi2 -t docker.io/klzsysy/comfyui-gaudi:v0.49.0 .
+#
+# Override PyPI mirror or add extra packages if needed:
+#   docker build -f Dockerfile.gaudi2 \
+#     --build-arg PIP_INDEX_URL=https://mirrors.sustech.edu.cn/pypi/web/simple \
+#     -t docker.io/klzsysy/comfyui-gaudi:v0.49.0 .
+
+ARG BASE_IMAGE=intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+ARG COMFYUI_VERSION=0.49.0
+ARG PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
+ARG BUILD_GAUDI_TPC=1
+ARG EXTRA_PIP_PACKAGES=
+
+LABEL org.opencontainers.image.title="ComfyUI-Gaudi (Intel Gaudi2)" \
+      org.opencontainers.image.description="ComfyUI optimized for Intel Gaudi2 (Habana 1.24.2 / PyTorch 2.13) with 33 precompiled TPC-C kernels." \
+      org.opencontainers.image.version="${COMFYUI_VERSION}" \
+      org.opencontainers.image.source="https://github.com/klzsysy/ComfyUI-Gaudi" \
+      org.opencontainers.image.licenses="GPL-3.0"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PIP_INDEX_URL="${PIP_INDEX_URL}" \
+    UV_INDEX_URL="${PIP_INDEX_URL}" \
+    OMPI_MCA_btl_vader_single_copy_mechanism=none \
+    PATH="/opt/habanalabs/bin:${PATH}"
+
+SHELL ["/bin/bash", "-c"]
+
+WORKDIR /workspace/ComfyUI-Gaudi
+
+# Record vendor Habana PyTorch & torchvision state before installing Python deps.
+RUN set -euo pipefail \
+    && ln -sf /usr/bin/python3 /usr/bin/python \
+    && python3 -c 'import os, torch, torchvision; print(torch.__version__, os.path.realpath(torch.__file__), torchvision.__version__)' > /tmp/base_torch_state.txt \
+    && cat /tmp/base_torch_state.txt
+
+# Copy dependency manifests first for Docker layer caching.
+COPY requirements.txt manager_requirements.txt uv.toml /workspace/ComfyUI-Gaudi/
+
+# Install ComfyUI dependencies without replacing vendor Habana PyTorch.
+RUN set -euo pipefail \
+    && python3 -c 'import re; from pathlib import Path; skip={"torch","torchvision","torchaudio","triton","xformers"}; nodeps={"torchsde","kornia","spandrel","comfy-kitchen","comfy-aimdo","comfy-angle"}; n,d=[],[]; [((d if re.split(r"[<>=!~;\[\s@]",s,1)[0].strip().lower().replace("_","-") in nodeps else n).append(s)) for raw in Path("/workspace/ComfyUI-Gaudi/requirements.txt").read_text(encoding="utf-8").splitlines() for s in [raw.strip()] if s and not s.startswith("#") and re.split(r"[<>=!~;\[\s@]",s,1)[0].strip().lower().replace("_","-") not in skip]; Path("/tmp/reqs-normal.txt").write_text("\n".join(n)+("\n" if n else ""),encoding="utf-8"); Path("/tmp/reqs-nodeps.txt").write_text("\n".join(d)+("\n" if d else ""),encoding="utf-8")' \
+    && if [ -s /tmp/reqs-normal.txt ]; then pip install -r /tmp/reqs-normal.txt; fi \
+    && if [ -s /tmp/reqs-nodeps.txt ]; then pip install --no-deps -r /tmp/reqs-nodeps.txt; fi \
+    && pip install trampoline kornia-rs typing-extensions packaging pytest \
+    && pip install -r /workspace/ComfyUI-Gaudi/manager_requirements.txt \
+    && if [ -n "${EXTRA_PIP_PACKAGES}" ]; then pip install ${EXTRA_PIP_PACKAGES}; fi \
+    && BASE_STATE="$(cat /tmp/base_torch_state.txt)" \
+    && CUR_STATE="$(python3 -c 'import os, torch, torchvision; print(torch.__version__, os.path.realpath(torch.__file__), torchvision.__version__)')" \
+    && echo "Verified vendor PyTorch unchanged: ${CUR_STATE}" \
+    && test "${BASE_STATE}" = "${CUR_STATE}" \
+    && python3 -c "import habana_frameworks.torch" \
+    && rm -f /tmp/reqs-normal.txt /tmp/reqs-nodeps.txt /tmp/base_torch_state.txt
+
+COPY . /workspace/ComfyUI-Gaudi
+
+RUN set -euo pipefail \
+    && chmod +x init-hpu.sh start-hpu.sh stop-hpu.sh scripts/gaudi/start.sh scripts/gaudi/docker-entrypoint.sh \
+    && if [ "${BUILD_GAUDI_TPC}" = "1" ]; then \
+         PT_HPU_LAZY_MODE=0 python3 /workspace/ComfyUI-Gaudi/scripts/gaudi/build_qwen35_tpc.py --force; \
+         python3 /workspace/ComfyUI-Gaudi/scripts/gaudi/build_qwen35_tpc.py --check; \
+         rm -f /workspace/ComfyUI-Gaudi/build/hpu/*.o; \
+         python3 /workspace/ComfyUI-Gaudi/scripts/gaudi/build_qwen35_tpc.py --check; \
+       fi
+
+# Offline sanity check for version, core imports, and precompiled TPC-C artifacts.
+RUN python3 -c 'import importlib, os, sys; from pathlib import Path; sys.path.insert(0, "/workspace/ComfyUI-Gaudi"); import comfyui_version; ev=os.environ.get("COMFYUI_VERSION","").strip(); assert (not ev or comfyui_version.__version__==ev), f"Expected {ev}, got {comfyui_version.__version__}"; [importlib.import_module(m) for m in ("torch","torchvision","habana_frameworks.torch","transformers","safetensors","aiohttp","sqlalchemy","alembic","kornia","spandrel","torchsde","av","blake3","simpleeval","comfy_aimdo","comfy_kitchen","pydantic_settings","comfyui_frontend_package","comfyui_workflow_templates","comfyui_embedded_docs","comfyui_manager","uv")]; sys.path.insert(0,"/workspace/ComfyUI-Gaudi/scripts/gaudi"); import build_qwen35_tpc; bdir=Path("/workspace/ComfyUI-Gaudi/build/hpu"); assert os.environ.get("BUILD_GAUDI_TPC","1")!="1" or (len(build_qwen35_tpc.KERNELS)==33 and all((bdir/r).is_file() and (bdir/r).stat().st_size>0 for r in ("libcomfy_qwen35_tpc.so","comfy_qwen35_tpc_bridge.so","qwen35_tpc.fingerprint"))); print(f"OK: ComfyUI={comfyui_version.__version__} TPC_KERNELS={len(build_qwen35_tpc.KERNELS)}")'
+
+ENV PT_HPU_LAZY_MODE=0 \
+    GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so:/workspace/ComfyUI-Gaudi/build/hpu/libcomfy_qwen35_tpc.so \
+    UV_CONFIG_FILE=/workspace/ComfyUI-Gaudi/uv.toml \
+    HABANA_VISIBLE_DEVICES=all \
+    HF_HOME=/root/.cache/huggingface \
+    COMFYUI_LISTEN=0.0.0.0 \
+    COMFYUI_PORT=8189 \
+    COMFYUI_ENABLE_MANAGER=1 \
+    COMFYUI_PERSIST_VENV=1 \
+    COMFYUI_VENV_DIR=/cache/comfyui-gaudi/venv \
+    COMFYUI_INSTALL_CUSTOM_NODE_REQS=0
+
+RUN mkdir -p /workspace/ComfyUI-Gaudi/{models,output,input,user,custom_nodes,temp} \
+             /cache/comfyui-gaudi \
+             /root/.cache/huggingface
+
+EXPOSE 8189
+
+ENTRYPOINT ["/workspace/ComfyUI-Gaudi/scripts/gaudi/docker-entrypoint.sh"]
+CMD []

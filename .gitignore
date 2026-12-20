@@ -30,4 +30,6 @@ uv.lock
 /.run/
 /logs/
 /.gaudi.env
+/.env
+/.make.env
 /build/hpu/

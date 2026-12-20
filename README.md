@@ -114,6 +114,49 @@ PT_HPU_LAZY_MODE=0 GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so \
 
   `scripts/gaudi/start.sh` always runs `.venv/bin/python main.py` with `PT_HPU_LAZY_MODE=0`, appends `build/hpu/libcomfy_qwen35_tpc.so` to `GC_KERNEL_PATH`, exports `UV_CONFIG_FILE` (`uv.toml`) to protect vendor Habana PyTorch during ComfyUI-Manager package installs, and passes the HPU-compatible ComfyUI flags (`--disable-dynamic-vram --disable-pinned-memory --disable-async-offload --disable-xformers --use-pytorch-cross-attention --enable-manager`). Set `COMFY_HPU_DISABLE_QWEN35_TPC=1` to explicitly fall back to PyTorch kernels.
 
+### 4. Docker Compose Quick Start
+
+The container image is based on `intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04` (Python 3.12, Habana PyTorch `2.13.0a0`) and precompiles all **33 Gaudi2 TPC-C kernels** into `/workspace/ComfyUI-Gaudi/build/hpu/`. Default tags follow the ComfyUI baseline version: `docker.io/klzsysy/comfyui-gaudi:v0.49.0`, `:v0.49.0-gaudi2-1.24.2`, and `:latest`.
+
+[`docker-compose.yml`](docker-compose.yml) passes `/dev/accel` and `/dev/infiniband` directly (no `habana-container-runtime` required) and uses isolated container shared memory (`shm_size: 16gb`) rather than `ipc: host` so `root`-owned `/dev/shm/mem_usage_accel*` files never leak onto the host.
+
+#### Start with Docker Compose
+
+```bash
+MODELS_DIR=/path/to/models docker compose up -d
+docker compose ps
+docker compose logs -f comfyui-gaudi
+```
+
+Create a local `.env` file (gitignored) beside `docker-compose.yml` to persist overrides (shell env vars take precedence):
+
+```dotenv
+COMFYUI_GAUDI_IMAGE=docker.io/klzsysy/comfyui-gaudi:v0.49.0
+MODELS_DIR=/path/to/models
+OUTPUT_DIR=./output
+INPUT_DIR=./input
+USER_DIR=./user
+CUSTOM_NODES_DIR=./custom_nodes
+COMFYUI_LISTEN=0.0.0.0
+COMFYUI_PORT=8189
+# Optional: pin a single card by module_id on multi-card hosts
+# HABANA_VISIBLE_MODULES=7
+# Optional: install custom_nodes/*/requirements.txt into the persistent thin venv (excludes torch*)
+# COMFYUI_INSTALL_CUSTOM_NODE_REQS=1
+# SHM_SIZE=16gb
+```
+
+When `COMFYUI_PERSIST_VENV=1` (default), the entrypoint creates a thin `--system-site-packages` venv under `${CACHE_DIR:-~/.cache/comfyui-gaudi}/venv` so ComfyUI-Manager and optional custom-node installs persist across container recreations while keeping the vendor Habana PyTorch and precompiled TPC-C kernels intact (`UV_CONFIG_FILE=uv.toml`).
+
+#### Build, Verify, and Push from Source (`Makefile`)
+
+```bash
+make build                                          # builds :v0.49.0, :v0.49.0-gaudi2-1.24.2, and :latest
+make verify                                         # offline check of scripts, imports, version, and 33 TPC kernels
+make push-staging STAGING_IMAGE=my.registry/repo    # optional internal staging push (or set in .make.env)
+make push-public                                    # push verified tags to Docker Hub
+```
+
 ---
 
 ## Features
