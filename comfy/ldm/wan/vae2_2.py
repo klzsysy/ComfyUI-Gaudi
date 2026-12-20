@@ -270,6 +270,9 @@ class ResidualBlock(nn.Module):
                     out.narrow(-2, a, b - a).copy_(y)
                 return out
             # single image: the whole block runs in strips so its intermediates never exist at full size
+            if x.device.type == "hpu":
+                # Synapse 1.24.2 corrupts in-place add_ on these HPU BF16 Conv3d outputs.
+                return strip_apply(lambda s: self.residual(s) + self.shortcut(s), x, halo=2)
             return strip_apply(lambda s: self.residual(s).add_(self.shortcut(s)), x, halo=2)
         old_x = x
         for layer in self.residual:

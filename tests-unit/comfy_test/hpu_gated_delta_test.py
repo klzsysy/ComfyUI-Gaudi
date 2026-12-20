@@ -72,7 +72,8 @@ def test_compiled_deferred_state_reuse(batch, rows, heads, key_heads, dtype):
         if turn == 2:
             w_a, w_b = rand(heads, hidden), rand(heads, hidden)
             conv_weight = rand(channels, 1, 4)
-        ctl = torch.tensor([len(path), turn % 2] + path + [0] * (8 - len(path)) + parents + [-1] * (8 - rows) + program + [0] * (8 - rows), device=device, dtype=torch.int32)
+        slot_max = comfy_kitchen.gated_delta_slot_max
+        ctl = torch.tensor([len(path), turn % 2] + path + [0] * (slot_max - len(path)) + parents + [-1] * (slot_max - rows) + program + [0] * (slot_max - rows), device=device, dtype=torch.int32)
         projected = rand(batch, rows, channels)
         x, z = rand(batch, rows, hidden), rand(batch, rows, heads * dim)
         outputs = []

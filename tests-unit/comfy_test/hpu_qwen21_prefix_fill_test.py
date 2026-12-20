@@ -64,7 +64,7 @@ def test_modulated_norm_and_gated_residual_exact(monkeypatch, in_training, prefi
 
         working = x.clone()
         got_res = qwen._gated_residual(working, y, (g_prefix, g_target), prefix_len)
-        assert got_res.data_ptr() == working.data_ptr()
+        assert (got_res.data_ptr() == working.data_ptr()) == (not in_training)
         ref_res = x.clone()
         ref_res[:, prefix_len:].addcmul_(y[:, prefix_len:], g_target)
         if prefix_len:

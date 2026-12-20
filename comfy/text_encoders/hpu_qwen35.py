@@ -944,6 +944,9 @@ def can_compile_mtp(qwen, embeds, pkv, mtp_kv, qwen_transformer_cls, linear_kv_c
                     return False
     if type(mtp_kv) is not FixedKVCache or qwen.mtp.layers[0].self_attn.comfy_attention.method is not None:
         return False
+    for cache in (*pkv, mtp_kv):
+        if cache.storage is not None and any(w.comfy_cast_weights or hasattr(w, "_v") for w in cache.storage.values()):
+            return False
     if qwen.mtp.layers[0].mlp.merged_mlp:
         return False
     for layer, cache in zip(qwen.model.layers, pkv):

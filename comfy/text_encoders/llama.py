@@ -62,7 +62,14 @@ class FixedKV:
         with contextlib.ExitStack() as stack:
             try:
                 for key, (owner, name) in fields.items():
-                    value, _ = stack.enter_context(self.storage[key].access(device))
+                    storage_mod = self.storage[key]
+                    value, _ = stack.enter_context(storage_mod.access(device))
+                    if isinstance(value, torch.nn.Parameter):
+                        sig = (value.data_ptr(), value.shape, value.stride(), value.dtype, value.device)
+                        cached = getattr(storage_mod, "_plain_weight", None)
+                        if cached is None or cached[0] != sig:
+                            storage_mod._plain_weight = (sig, value.data)
+                        value = storage_mod._plain_weight[1]
                     setattr(owner, name, value)
                 yield
             finally:
@@ -1439,7 +1446,10 @@ class BaseGenerate:
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
-        state = {} if model_state is None else model_state.metadata
+        if model_state is None:
+            from comfy.model_state import ModelState
+            model_state = ModelState()
+        state = model_state.metadata
         max_cache_len = self.cache_capacity(state.get("length", 0) + embeds.shape[1] + max_length, state)
         initial_tokens = state.get("penalty_tokens", initial_tokens)
         generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None

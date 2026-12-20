@@ -225,7 +225,7 @@ def test_mtp_can_compile_fallback_routes(hpu_env, monkeypatch, mode):
     dtype = torch.float32 if mode == "fp32" else torch.bfloat16
     model = make_mtp_model(device=device, dtype=dtype, quantized=(device == "hpu" and dtype == torch.bfloat16))
     x = torch.ones(2 if mode == "batch" else 1, 4, 64, device=device, dtype=dtype)
-    pkv = model.init_kv_cache(x.shape[0], 32, device, dtype)
+    pkv = model.init_kv_cache(x.shape[0], 32, device, dtype).caches
     mtp_kv = model.mtp.layers[0].self_attn.init_kv_cache(x.shape[0], 16, device, dtype, {})
     monkeypatch.setattr(args, "disable_comfy_compiler", mode == "disabled")
     monkeypatch.setattr(args, "use_ck_attention", mode == "kitchen")
@@ -254,7 +254,7 @@ def test_mtp_can_compile_fallback_routes(hpu_env, monkeypatch, mode):
 def test_mtp_off_on_mtp_checkpoint_uses_compiled_single_token_path(hpu_env):
     model = make_mtp_model(quantized=True, quantize_mtp=True, weight_seed=77)
     x = torch.ones(1, 1, 64, device="hpu", dtype=torch.bfloat16)
-    caches = model.init_kv_cache(1, 32, "hpu", torch.bfloat16)
+    caches = model.init_kv_cache(1, 32, "hpu", torch.bfloat16).caches
     with torch.no_grad():
         assert model._can_compile_generation(x, caches)
         prompt = torch.arange(1, 13, device="hpu").unsqueeze(0)

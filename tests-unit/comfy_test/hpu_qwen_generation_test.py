@@ -6,9 +6,20 @@ from types import SimpleNamespace
 from torch._dynamo.backends.registry import lookup_backend
 
 import comfy.model_management
+import comfy.model_state
 import comfy.ops
 from comfy.cli_args import args
 from comfy.text_encoders import hpu_kv_attention, qwen35
+
+
+def _materialize_caches(cache_model, device):
+    loaded = cache_model.load(comfy.model_state.ModelState(), torch.device(device))
+    for cache in loaded.caches:
+        with cache.cast(torch.device(device)):
+            bound = [(owner, name, getattr(owner, name)) for owner, name in cache.state_tensors().values()]
+        for owner, name, val in bound:
+            setattr(owner, name, val)
+    return loaded.caches
 
 
 def test_decode_preserves_optional_final_norm():
@@ -54,7 +65,7 @@ def generator(device="hpu", dtype=torch.bfloat16, quantized=False, lm_head=False
         result.model = qwen35.Qwen35Transformer(config, device='cpu', dtype=dtype, ops=operations)
         result.model.load_state_dict(state)
         result.model.to(device)
-    caches = result.init_kv_cache(1, 32, device, dtype)
+    caches = _materialize_caches(result.init_kv_cache(1, 32, device, dtype), device)
     for cache in caches:
         cache.index = 17
     return result, caches
@@ -276,7 +287,7 @@ def test_generation_reuses_decoder_across_kv_capacities(hpu, monkeypatch, quanti
     x = torch.ones(1, 1, 64, device='hpu', dtype=torch.bfloat16)
     with torch.no_grad():
         for capacity in (32, 33, 127, 256, 257, 6897, 6899, 6900, 6901, 8192, 8193, 32):
-            caches = model.init_kv_cache(1, capacity, 'hpu', torch.bfloat16)
+            caches = _materialize_caches(model.init_kv_cache(1, capacity, 'hpu', torch.bfloat16), 'hpu')
             for cache in caches:
                 cache.index = 17
                 if type(cache) is qwen35.LinearKV:
@@ -304,16 +315,24 @@ def test_generation_isolates_same_length_prompts_and_recomputed_requests(hpu, mo
     scores = []
 
     def fresh_cache(*values):
-        caches = initial_cache(*values)
-        for cache in caches:
-            assert cache.index == 0
-            assert torch.count_nonzero(cache.key.cpu()) == 0
-            assert torch.count_nonzero(cache.value.cpu()) == 0
-        for previous in requests:
-            assert all(current.key.data_ptr() != old.key.data_ptr() for current, old in zip(caches, previous))
-            assert all(current.value.data_ptr() != old.value.data_ptr() for current, old in zip(caches, previous))
-        requests.append(caches)
-        return caches
+        cache_model = initial_cache(*values)
+        orig_load = cache_model.load
+
+        def checked_load(state, dev):
+            loaded = orig_load(state, dev)
+            caches = loaded.caches
+            for cache in caches:
+                assert cache.index == 0
+                assert torch.count_nonzero(cache.storage["key"].weight.cpu()) == 0
+                assert torch.count_nonzero(cache.storage["value"].weight.cpu()) == 0
+            for previous in requests:
+                assert all(current.storage["key"].weight.data_ptr() != old.storage["key"].weight.data_ptr() for current, old in zip(caches, previous))
+                assert all(current.storage["value"].weight.data_ptr() != old.storage["value"].weight.data_ptr() for current, old in zip(caches, previous))
+            requests.append(caches)
+            return loaded
+
+        cache_model.load = checked_load
+        return cache_model
 
     def capture_logits(hidden):
         result = logits(hidden)
@@ -337,8 +356,8 @@ def test_generation_isolates_same_length_prompts_and_recomputed_requests(hpu, mo
         expected_a = generate(prompt_a)
         expected_b = generate(prompt_b)
         assert not torch.equal(expected_a[1][0], expected_b[1][0])
-        assert any(torch.count_nonzero(cache.key.cpu()) > 0 for cache in requests[0])
-        assert any(torch.count_nonzero(cache.value.cpu()) > 0 for cache in requests[0])
+        assert any(torch.count_nonzero(cache.storage["key"].weight.cpu()) > 0 for cache in requests[0])
+        assert any(torch.count_nonzero(cache.storage["value"].weight.cpu()) > 0 for cache in requests[0])
         actual_a = generate(prompt_a)
         assert actual_a[0] == expected_a[0]
         torch.testing.assert_close(actual_a[1], expected_a[1], atol=0, rtol=0)

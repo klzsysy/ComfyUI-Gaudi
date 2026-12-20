@@ -1234,6 +1234,8 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
                for parameter in self.model.parameters()):
             return False
         for layer, cache in zip(self.model.layers, past_key_values):
+            if cache.storage is not None and any(w.comfy_cast_weights or hasattr(w, "_v") for w in cache.storage.values()):
+                return False
             if not layer.hpu_compile_mlp_residual:
                 return False
             if layer.layer_type == "linear_attention":
@@ -1273,37 +1275,40 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
             if current is None or current.shape[1] != 1 or not caches or caches[0].index == 0:
                 return original(*values, **kwargs)
             comfy.model_management.throw_exception_if_processing_interrupted()
-            if proxies is None:
-                proxies = []
+            with contextlib.ExitStack() as kv_stack:
                 for cache in caches:
-                    if type(cache) is LinearKV:
-                        proxy = ImmediateLinearKV(cache.key, cache.value, 1, None, None,
-                                                  cache.g_decay, cache.dt_bias, cache.norm_weight)
-                    else:
-                        # Reuse the decoder graph when a prompt changes the KV capacity.
-                        torch._dynamo.mark_dynamic(cache.key, 2)
-                        torch._dynamo.mark_dynamic(cache.value, 2)
-                        proxy = HPUSingleTokenKV(cache.key, cache.value, 1, cache.position, cache.seqlen, {"tree": None})
-                        proxy.native_rope = native_rotary
-                    proxies.append(proxy)
-            for cache in caches:
-                if not native_fp8 or type(cache) is not LinearKV:
-                    cache.prepare(1)
-            positions = kwargs.get("position_ids")
-            if positions is None and rotary_capacity:
-                if rotary_table is None:
-                    positions = torch.arange(rotary_capacity, device=current.device).unsqueeze(0)
-                    rotary_table = rope_matrix(self.model.compute_freqs_cis(positions, current.device))
-                # Canonicalize singleton strides too; preserve_format retains the table capacity.
-                rotary = rotary_table[:, :, caches[0].index:caches[0].index + 1].clone(memory_format=torch.contiguous_format)
-            else:
-                if positions is None:
-                    positions = torch.arange(caches[0].index, caches[0].index + 1, device=current.device).unsqueeze(0)
-                rotary = rope_matrix(self.model.compute_freqs_cis(positions, current.device))
-            hidden = _compiled_hpu_decode()(self.model, current.clone(), rotary, proxies)
-            for cache in caches:
-                cache.advance(1)
-            return hidden, None, caches
+                    kv_stack.enter_context(cache.cast(current.device))
+                if proxies is None:
+                    proxies = []
+                    for cache in caches:
+                        if type(cache) is LinearKV:
+                            proxy = ImmediateLinearKV(cache.key, cache.value, 1, None, None,
+                                                      cache.g_decay, cache.dt_bias, cache.norm_weight)
+                        else:
+                            # Reuse the decoder graph when a prompt changes the KV capacity.
+                            torch._dynamo.mark_dynamic(cache.key, 2)
+                            torch._dynamo.mark_dynamic(cache.value, 2)
+                            proxy = HPUSingleTokenKV(cache.key, cache.value, 1, cache.position, cache.seqlen, {"tree": None})
+                            proxy.native_rope = native_rotary
+                        proxies.append(proxy)
+                for cache in caches:
+                    if not native_fp8 or type(cache) is not LinearKV:
+                        cache.prepare(1)
+                positions = kwargs.get("position_ids")
+                if positions is None and rotary_capacity:
+                    if rotary_table is None:
+                        positions = torch.arange(rotary_capacity, device=current.device).unsqueeze(0)
+                        rotary_table = rope_matrix(self.model.compute_freqs_cis(positions, current.device))
+                    # Canonicalize singleton strides too; preserve_format retains the table capacity.
+                    rotary = rotary_table[:, :, caches[0].index:caches[0].index + 1].clone(memory_format=torch.contiguous_format)
+                else:
+                    if positions is None:
+                        positions = torch.arange(caches[0].index, caches[0].index + 1, device=current.device).unsqueeze(0)
+                    rotary = rope_matrix(self.model.compute_freqs_cis(positions, current.device))
+                hidden = _compiled_hpu_decode()(self.model, current.clone(), rotary, proxies)
+                for cache in caches:
+                    cache.advance(1)
+                return hidden, None, caches
 
         return forward
 
@@ -1327,6 +1332,9 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         verify_widths = (8, 16) if depth_adaptive else (capacity,)
         max_rows = 16 if depth_adaptive else max(8, capacity)
         headroom = 40 if device.type == "hpu" else max_rows - 1
+        if model_state is None:
+            from comfy.model_state import ModelState
+            model_state = ModelState()
         state = model_state.metadata
         past_length = state.get("length", 0)
         cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + headroom, state)
@@ -1435,15 +1443,29 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
                 kv.tracker["tree"] = tree
         # only attention caches move rows on commit; linear caches record the path for the next forward
         attention_kv = [kv for kv in pkv if not isinstance(kv, LinearKV)]
+        kv_stack = contextlib.ExitStack()
+        hpu_kv_resident = (
+            drafter is None and past_length == 0 and mtp_kv is not None
+            and not any(
+                w.comfy_cast_weights or hasattr(w, "_v")
+                for c in (*pkv, mtp_kv) if c.storage is not None
+                for w in c.storage.values()
+            )
+        )
+        if hpu_kv_resident:
+            for c in (*pkv, mtp_kv):
+                kv_stack.enter_context(c.cast(device))
         hpu_runner = (
             hpu_qwen35.build_mtp_runner(
                 self, embeds, pkv, mtp_kv, tree, ftab, sampling, Qwen35Transformer, LinearKV, _QWEN35_FREQS,
                 pen_mask=pen_mask, adaptive=adaptive,
                 repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
             )
-            if (drafter is None and past_length == 0 and mtp_kv is not None)
+            if hpu_kv_resident
             else None
         )
+        if hpu_runner is None:
+            kv_stack.close()
         topk_k = 7 if adaptive else tree.fanout
         ancestor_indices = hpu_qwen35.tree_ancestor_indices(tree, device) if hpu_runner is not None else None
         gather_idx = hpu_qwen35.tree_draft_gather_indices(tree, topk_k, device) if hpu_runner is not None else None
@@ -1824,6 +1846,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
                     report_generated_tokens(ids)
                     update_progress(len(commit))
         finally:
+            kv_stack.close()
             console.close()
             comfy.model_prefetch.cleanup_prefetch_queues()
             # A resumed cache decodes as a chain until its next verify installs a tree.
