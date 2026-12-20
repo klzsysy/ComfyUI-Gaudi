@@ -118,7 +118,7 @@ PT_HPU_LAZY_MODE=0 GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so \
 
 The container image is based on `intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04` (Python 3.12, Habana PyTorch `2.13.0a0`) and precompiles all **33 Gaudi2 TPC-C kernels** into `/workspace/ComfyUI-Gaudi/build/hpu/`. Default tags follow the ComfyUI baseline version: `docker.io/klzsysy/comfyui-gaudi:v0.49.0`, `:v0.49.0-gaudi2-1.24.2`, and `:latest`.
 
-[`docker-compose.yml`](docker-compose.yml) passes `/dev/accel` and `/dev/infiniband` directly (no `habana-container-runtime` required) and uses isolated container shared memory (`shm_size: 16gb`) rather than `ipc: host` so `root`-owned `/dev/shm/mem_usage_accel*` files never leak onto the host.
+[`docker-compose.yml`](docker-compose.yml) passes `/dev/accel` and `/dev/infiniband` directly (no `habana-container-runtime` required), shares host `/dev/shm` (`ipc: host`) so host `hl-smi` reports real active HBM usage instead of the 100% kernel pool reservation, and runs as a non-root user (`COMFYUI_UID`/`COMFYUI_GID`, default `1000:1000`) so `/dev/shm/mem_usage_accel*`, `output/`, and `user/` stay non-root owned (avoiding `fs.protected_regular>=1` permission errors).
 
 #### Start with Docker Compose
 
@@ -139,11 +139,13 @@ USER_DIR=./user
 CUSTOM_NODES_DIR=./custom_nodes
 COMFYUI_LISTEN=0.0.0.0
 COMFYUI_PORT=8189
+COMFYUI_UID=1000
+COMFYUI_GID=1000
 # Optional: pin a single card by module_id on multi-card hosts
 # HABANA_VISIBLE_MODULES=7
 # Optional: install custom_nodes/*/requirements.txt into the persistent thin venv (excludes torch*)
 # COMFYUI_INSTALL_CUSTOM_NODE_REQS=1
-# SHM_SIZE=16gb
+# IPC_MODE=host
 ```
 
 When `COMFYUI_PERSIST_VENV=1` (default), the entrypoint creates a thin `--system-site-packages` venv under `${CACHE_DIR:-~/.cache/comfyui-gaudi}/venv` so ComfyUI-Manager and optional custom-node installs persist across container recreations while keeping the vendor Habana PyTorch and precompiled TPC-C kernels intact (`UV_CONFIG_FILE=uv.toml`).

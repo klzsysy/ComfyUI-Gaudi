@@ -80,7 +80,7 @@ ENV PT_HPU_LAZY_MODE=0 \
     GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so:/workspace/ComfyUI-Gaudi/build/hpu/libcomfy_qwen35_tpc.so \
     UV_CONFIG_FILE=/workspace/ComfyUI-Gaudi/uv.toml \
     HABANA_VISIBLE_DEVICES=all \
-    HF_HOME=/root/.cache/huggingface \
+    HF_HOME=/cache/huggingface \
     COMFYUI_LISTEN=0.0.0.0 \
     COMFYUI_PORT=8189 \
     COMFYUI_ENABLE_MANAGER=1 \
@@ -90,7 +90,9 @@ ENV PT_HPU_LAZY_MODE=0 \
 
 RUN mkdir -p /workspace/ComfyUI-Gaudi/{models,output,input,user,custom_nodes,temp} \
              /cache/comfyui-gaudi \
-             /root/.cache/huggingface
+             /cache/huggingface \
+    && rm -rf /var/log/habana_logs/* \
+    && chmod 1777 /workspace/ComfyUI-Gaudi/temp /cache /cache/comfyui-gaudi /cache/huggingface /var/log/habana_logs
 
 EXPOSE 8189
 

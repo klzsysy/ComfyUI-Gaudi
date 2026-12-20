@@ -2,7 +2,8 @@
 # Quick-start Docker Compose for ComfyUI-Gaudi on Intel Gaudi2.
 #
 # Uses direct /dev/accel and /dev/infiniband device passthrough
-# (no habana-container-runtime required) and isolated shm_size.
+# (no habana-container-runtime required), ipc: host for accurate host `hl-smi`
+# HBM reporting, and a non-root container UID/GID matching the host user.
 #
 # Quick start:
 #   MODELS_DIR=/path/to/models docker compose up -d
@@ -16,13 +17,16 @@ services:
       context: .
       dockerfile: Dockerfile.gaudi2
     container_name: ${CONTAINER_NAME:-comfyui-gaudi}
+    user: "${COMFYUI_UID:-1000}:${COMFYUI_GID:-1000}"
     devices:
       - /dev/accel:/dev/accel
       - /dev/infiniband:/dev/infiniband
-    # Isolate container /dev/shm instead of ipc: host so root-owned
-    # /dev/shm/mem_usage_accel* files never leak into host /dev/shm and break
-    # hl-smi memory reporting for non-root host HPU services (fs.protected_regular>=1).
-    shm_size: ${SHM_SIZE:-16gb}
+    # Share host /dev/shm so host `hl-smi` reads live /dev/shm/mem_usage_accel*
+    # active HBM usage instead of falling back to the 100% kernel pool size.
+    # Pair with non-root COMFYUI_UID/COMFYUI_GID (default 1000:1000) so files
+    # under host /dev/shm and mounted output/user dirs stay non-root owned
+    # (avoiding fs.protected_regular>=1 EACCES for non-root host HPU jobs).
+    ipc: ${IPC_MODE:-host}
     cap_add:
       - SYS_NICE
     ulimits:
@@ -37,7 +41,7 @@ services:
       - "${INPUT_DIR:-./input}:/workspace/ComfyUI-Gaudi/input"
       - "${USER_DIR:-./user}:/workspace/ComfyUI-Gaudi/user"
       - "${CUSTOM_NODES_DIR:-./custom_nodes}:/workspace/ComfyUI-Gaudi/custom_nodes"
-      - "${HF_CACHE_DIR:-~/.cache/huggingface}:/root/.cache/huggingface"
+      - "${HF_CACHE_DIR:-~/.cache/huggingface}:/cache/huggingface"
       - "${CACHE_DIR:-~/.cache/comfyui-gaudi}:/cache/comfyui-gaudi"
     environment:
       - HABANA_VISIBLE_DEVICES=${HABANA_VISIBLE_DEVICES:-all}
@@ -51,7 +55,7 @@ services:
       - COMFYUI_INSTALL_CUSTOM_NODE_REQS=${COMFYUI_INSTALL_CUSTOM_NODE_REQS:-0}
       - COMFYUI_EXTRA_MODEL_PATHS=${COMFYUI_EXTRA_MODEL_PATHS:-}
       - COMFYUI_EXTRA_ARGS=${COMFYUI_EXTRA_ARGS:-}
-      - HF_HOME=/root/.cache/huggingface
+      - HF_HOME=/cache/huggingface
       # Optional pass-through variables (read from shell env or local .env when set).
       - COMFY_HPU_DISABLE_QWEN35_TPC
       - PT_HPU_ACC_THREAD_VERSION

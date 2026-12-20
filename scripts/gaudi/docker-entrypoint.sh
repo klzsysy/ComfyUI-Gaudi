@@ -8,6 +8,23 @@ export GC_KERNEL_PATH="${GC_KERNEL_PATH:-/usr/lib/habanalabs/libtpc_kernels.so}"
 export UV_CONFIG_FILE="${UV_CONFIG_FILE:-$root/uv.toml}"
 export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
 
+# Ensure HOME and tool caches are writable when running as a non-root UID.
+if mkdir -p /cache/comfyui-gaudi 2>/dev/null && [[ -w /cache/comfyui-gaudi ]]; then
+    cache_root="/cache/comfyui-gaudi"
+else
+    cache_root="/tmp/comfyui-gaudi"
+    mkdir -p "$cache_root"
+fi
+if [[ -z "${HOME:-}" || "${HOME}" == "/" || ! -d "${HOME}" || ! -w "${HOME}" ]]; then
+    export HOME="$cache_root/home"
+fi
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$cache_root/cache}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$cache_root/uv-cache}"
+export MPLCONFIGDIR="${MPLCONFIGDIR:-$cache_root/mpl}"
+export HF_HOME="${HF_HOME:-/cache/huggingface}"
+export HABANA_LOGS="${cache_root}/habana_logs/"
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$UV_CACHE_DIR" "$MPLCONFIGDIR" "$HABANA_LOGS"
+
 if [[ "${COMFY_HPU_DISABLE_QWEN35_TPC:-0}" != "1" ]]; then
     qwen35_tpc_library="$root/build/hpu/libcomfy_qwen35_tpc.so"
     qwen35_tpc_bridge="$root/build/hpu/comfy_qwen35_tpc_bridge.so"
