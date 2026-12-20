@@ -1467,13 +1467,9 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
         # Per-format scales; fp8 dtype views handle both legacy uint8-on-disk and native fp8.
         if module.quant_format in ("float8_e4m3fn", "float8_e5m2"):
             scales = {"scale": pop_scale("weight_scale")}
-            if module.quant_format == "float8_e4m3fn" and module._hpu_fp8 and not module._full_precision_mm:
+            if module.quant_format == "float8_e4m3fn" and module._hpu_fp8:
                 # Decode checkpoint bytes on CPU before entering Gaudi2's narrower range.
-                weight = weight.view(torch.float8_e4m3fn)
-                decoded = weight.cpu().float()
-                if decoded.abs().max().item() > 240.0:
-                    weight = (decoded * 0.5).to(torch.float8_e4m3fn)
-                    scales["scale"] = scales["scale"].float() * 2.0
+                weight, scales["scale"] = quant_ops.hpu_rescale_e4m3_weight_for_gaudi2(weight, scales["scale"])
                 module.layout_type = "HPUFP8E4M3Layout"
                 layout_cls = get_layout_class(module.layout_type)
         elif module.quant_format == "mxfp8":

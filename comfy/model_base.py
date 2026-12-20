@@ -2935,6 +2935,33 @@ class Krea2(BaseModel):
             ref_latents_method = kwargs.get("reference_latents_method", None)
             if ref_latents_method is not None:
                 out['ref_latents_method'] = comfy.conds.CONDConstant(ref_latents_method)
+        device = kwargs.get("device")
+        noise = kwargs.get("noise")
+        latent_shapes = kwargs.get("latent_shapes")
+        single_latent = not latent_shapes or (noise is not None and len(latent_shapes) == 1 and tuple(latent_shapes[0]) == tuple(noise.shape))
+        valid_noise = noise is not None and (noise.ndim == 4 or (noise.ndim == 5 and noise.shape[2] == 1))
+        if (cross_attn is not None and valid_noise and single_latent
+                and comfy.model_management.is_device_hpu(device)
+                and self.get_dtype_inference() == torch.bfloat16
+                and torch.is_inference_mode_enabled()
+                and not comfy.model_management.in_training
+                and kwargs.get("hooks") is None
+                and not ref_latents
+                and kwargs.get("area") is None
+                and kwargs.get("control") is None
+                and not comfy.ops.has_forward_hooks(self.diffusion_model)):
+            from comfy.ldm.krea2 import hpu as krea2_hpu
+            if not krea2_hpu.krea2_opt_disabled() and not krea2_hpu.krea2_phase1_only():
+                model_options = self.current_patcher.model_options if self.current_patcher is not None else {}
+                options = model_options.get("transformer_options", {})
+                if (not (set(model_options) - {"transformer_options"})
+                        and not any(options.get(k) for k in krea2_hpu._FORBIDDEN_OPTIONS)
+                        and (self.current_patcher is None or not self.current_patcher.hook_patches)):
+                    height, width = noise.shape[-2:]
+                    dtype = self.get_dtype_inference()
+                    txt, rope = self.diffusion_model.preprocess_text(cross_attn.to(device=device, dtype=dtype), height, width, options)
+                    out['prepared_context'] = comfy.conds.CONDRegular(txt)
+                    out['prepared_rope'] = comfy.conds.CONDConstant(rope)
         return out
 
     def extra_conds_shapes(self, **kwargs):

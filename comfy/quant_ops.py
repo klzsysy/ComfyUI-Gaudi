@@ -1,5 +1,14 @@
-import torch
+import concurrent.futures
+import ctypes
+import hashlib
 import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import numpy as np
+import torch
 
 from comfy.cli_args import args
 
@@ -87,6 +96,198 @@ import comfy.float
 # FP8 Layouts with Comfy-Specific Extensions
 # ==============================================================================
 
+_HPU_E4M3_DECODE_LUTS = {}
+_HPU_E4M3_HALF_U8_LUTS = {}
+_E4M3_HALF_U8_LUT_NP = (
+    (torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float() * 0.5)
+    .to(torch.float8_e4m3fn)
+    .view(torch.uint8)
+    .numpy()
+    .copy()
+)
+
+_E4M3_RESCALE_C_SOURCE = r"""
+#include <stddef.h>
+#include <stdint.h>
+
+int e4m3_needs_rescale_u8(const uint8_t* src, size_t n) {
+    for (size_t i = 0; i < n; i += 4096) {
+        size_t end = (i + 4096 < n) ? (i + 4096) : n;
+        for (size_t j = i; j < end; ++j) {
+            uint8_t m = src[j] & 0x7Fu;
+            if ((uint8_t)(m - 120u) < 7u) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+void e4m3_halve_u8(const uint8_t* src, uint8_t* dst, size_t n, int num_threads) {
+    if (num_threads < 1) {
+        num_threads = 1;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(num_threads) if(n >= 1048576)
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t b = src[i];
+        uint8_t s = b & 0x80u;
+        uint8_t m = b & 0x7Fu;
+        uint8_t out_m = (m >= 16u) ? ((m < 127u) ? (uint8_t)(m - 8u) : m)
+                                   : (uint8_t)((m >> 1) + (m & 1u & (m >> 1)));
+        dst[i] = (uint8_t)(s | out_m);
+    }
+}
+"""
+
+_E4M3_RESCALE_LIB_LOCK = threading.Lock()
+_E4M3_RESCALE_LIB = False  # False = uninitialized, None = unavailable
+
+
+def _hpu_e4m3_rescale_threads():
+    env = os.environ.get("COMFY_HPU_E4M3_RESCALE_THREADS")
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    return min(16, max(1, (os.cpu_count() or 1) // 2))
+
+
+def _get_hpu_e4m3_rescale_lib():
+    global _E4M3_RESCALE_LIB
+    if _E4M3_RESCALE_LIB is not False:
+        return _E4M3_RESCALE_LIB
+    with _E4M3_RESCALE_LIB_LOCK:
+        if _E4M3_RESCALE_LIB is not False:
+            return _E4M3_RESCALE_LIB
+        try:
+            digest = hashlib.sha256(_E4M3_RESCALE_C_SOURCE.encode("utf-8")).hexdigest()[:16]
+            tmpdir = tempfile.gettempdir()
+            so_path = os.path.join(tmpdir, f"comfy_hpu_e4m3_rescale_{digest}.so")
+            if not os.path.isfile(so_path):
+                cc = shutil.which("gcc") or shutil.which("cc")
+                if not cc:
+                    _E4M3_RESCALE_LIB = None
+                    return None
+                fd_c, c_path = tempfile.mkstemp(prefix="comfy_hpu_e4m3_", suffix=".c", dir=tmpdir)
+                tmp_so = os.path.join(tmpdir, f"comfy_hpu_e4m3_rescale_{digest}.{os.getpid()}.tmp.so")
+                try:
+                    with os.fdopen(fd_c, "w", encoding="utf-8") as f:
+                        f.write(_E4M3_RESCALE_C_SOURCE)
+                    cmd = [cc, "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC", c_path, "-o", tmp_so]
+                    res = subprocess.run(cmd, capture_output=True)
+                    if res.returncode != 0:
+                        cmd_no_omp = [cc, "-O3", "-march=native", "-shared", "-fPIC", c_path, "-o", tmp_so]
+                        subprocess.check_call(cmd_no_omp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    os.replace(tmp_so, so_path)
+                finally:
+                    for p in (c_path, tmp_so):
+                        if os.path.exists(p):
+                            try:
+                                os.unlink(p)
+                            except OSError:
+                                pass
+            lib = ctypes.CDLL(so_path)
+            lib.e4m3_needs_rescale_u8.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.e4m3_needs_rescale_u8.restype = ctypes.c_int
+            lib.e4m3_halve_u8.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            lib.e4m3_halve_u8.restype = None
+            _E4M3_RESCALE_LIB = lib
+        except Exception as e:
+            logging.debug("Falling back to NumPy E4M3 rescale helper: %s", e)
+            _E4M3_RESCALE_LIB = None
+        return _E4M3_RESCALE_LIB
+
+
+def _cpu_has_e4m3_gt240_np(arr):
+    flat = arr.ravel()
+    n = flat.size
+    step = 65536
+    for i in range(0, n, step):
+        c = flat[i:i + step]
+        m = np.bitwise_and(c, np.uint8(0x7F))
+        if np.any(np.subtract(m, np.uint8(120)) < np.uint8(7)):
+            return True
+    return False
+
+
+def _device_cache_key(device):
+    return (device.type, device.index if device.index is not None else 0)
+
+
+def _hpu_e4m3_decode_lut(device, dtype):
+    key = (*_device_cache_key(device), dtype)
+    lut = _HPU_E4M3_DECODE_LUTS.get(key)
+    if lut is None:
+        lut = (
+            torch.arange(256, dtype=torch.uint8, device="cpu")
+            .view(torch.float8_e4m3fn)
+            .float()
+            .to(dtype)
+            .to(device)
+        )
+        _HPU_E4M3_DECODE_LUTS[key] = lut
+    return lut
+
+
+def _hpu_e4m3_half_u8_lut(device):
+    key = _device_cache_key(device)
+    lut = _HPU_E4M3_HALF_U8_LUTS.get(key)
+    if lut is None:
+        lut = torch.from_numpy(_E4M3_HALF_U8_LUT_NP).to(device)
+        _HPU_E4M3_HALF_U8_LUTS[key] = lut
+    return lut
+
+
+def hpu_rescale_e4m3_weight_for_gaudi2(weight, scale, _use_c=True):
+    """Halve E4M3FN weights in-byte when any finite value exceeds Gaudi2's 240.0 range."""
+    w_u8 = weight.view(torch.uint8)
+    if w_u8.numel() == 0:
+        return weight.view(torch.float8_e4m3fn), scale
+    if w_u8.device.type == "cpu":
+        if not w_u8.is_contiguous():
+            w_u8 = w_u8.contiguous()
+        n = w_u8.numel()
+        lib = _get_hpu_e4m3_rescale_lib() if _use_c else None
+        if lib is not None:
+            if not lib.e4m3_needs_rescale_u8(w_u8.data_ptr(), n):
+                return weight.view(torch.float8_e4m3fn), scale
+            out_t = torch.empty(w_u8.shape, dtype=torch.uint8)
+            lib.e4m3_halve_u8(w_u8.data_ptr(), out_t.data_ptr(), n, _hpu_e4m3_rescale_threads())
+            return out_t.view(torch.float8_e4m3fn), scale.float() * 2.0
+        arr = w_u8.numpy()
+        if not _cpu_has_e4m3_gt240_np(arr):
+            return weight.view(torch.float8_e4m3fn), scale
+        flat = arr.ravel()
+        out_t = torch.empty(w_u8.shape, dtype=torch.uint8)
+        out = out_t.numpy().ravel()
+        threads = _hpu_e4m3_rescale_threads()
+        if threads > 1 and n >= 1048576:
+            step = (n + threads - 1) // threads
+
+            def _apply_chunk(idx):
+                start = idx * step
+                end = min(n, start + step)
+                if start < end:
+                    np.take(_E4M3_HALF_U8_LUT_NP, flat[start:end], out=out[start:end])
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+                list(pool.map(_apply_chunk, range(threads)))
+        else:
+            np.take(_E4M3_HALF_U8_LUT_NP, flat, out=out)
+        return out_t.view(torch.float8_e4m3fn), scale.float() * 2.0
+    mag = w_u8 & 0x7F
+    max_mag = int(mag.amax().item())
+    needs_rescale = max_mag >= 120 and (max_mag < 127 or bool(((mag >= 120) & (mag < 127)).any().item()))
+    if not needs_rescale:
+        return weight.view(torch.float8_e4m3fn), scale
+    lut = _hpu_e4m3_half_u8_lut(w_u8.device) if w_u8.device.type == "hpu" else torch.from_numpy(_E4M3_HALF_U8_LUT_NP).to(w_u8.device)
+    rescaled = lut[w_u8.int()].view(torch.float8_e4m3fn)
+    return rescaled, scale.float() * 2.0
+
+
 class _TensorCoreFP8LayoutBase(_CKFp8Layout):
     FP8_DTYPE = None  # Must be overridden in subclass
 
@@ -95,8 +296,8 @@ class _TensorCoreFP8LayoutBase(_CKFp8Layout):
         if qdata.device.type == "hpu" and qdata.dtype == torch.float8_e4m3fn:
             # Gaudi2 / Synapse 1.24.2 casts E4M3FN values above 240 to inf/NaN.
             # Decode the storage bytes with the full PyTorch E4M3FN range.
-            values = torch.arange(256, dtype=torch.uint8, device="cpu").view(torch.float8_e4m3fn).float().to(qdata.device)
-            decoded = values[qdata.view(torch.uint8).long()].to(params.orig_dtype)
+            values = _hpu_e4m3_decode_lut(qdata.device, params.orig_dtype)
+            decoded = values[qdata.view(torch.uint8).int()]
             return decoded * params.scale.to(params.orig_dtype)
         return super().dequantize(qdata, params)
 

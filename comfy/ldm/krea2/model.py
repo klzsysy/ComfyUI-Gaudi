@@ -20,6 +20,7 @@ import comfy.ldm.common_dit
 import comfy.utils
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope
+from comfy.ldm.krea2 import hpu as krea2_hpu
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
 from comfy.ldm.modules.torus import torus_layout
 
@@ -59,6 +60,10 @@ class SwiGLU(nn.Module):
         self.down = operations.Linear(mlpdim, features, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x):
+        if x.device.type == "hpu" and not krea2_hpu.krea2_opt_disabled():
+            g = krea2_hpu.krea2_fp8_linear(self.gate, x)
+            u = krea2_hpu.krea2_fp8_linear(self.up, x)
+            return krea2_hpu.krea2_fp8_linear(self.down, F.silu(g).mul_(u))
         return self.down(F.silu(self.gate(x)).mul_(self.up(x)))
 
 
@@ -80,7 +85,13 @@ class Attention(nn.Module):
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
         transformer_patches = transformer_options.get("patches", {})
         extra_options = transformer_options.copy()
-        q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+        if x.device.type == "hpu" and not krea2_hpu.krea2_opt_disabled():
+            q = krea2_hpu.krea2_fp8_linear(self.wq, x)
+            k = krea2_hpu.krea2_fp8_linear(self.wk, x)
+            v = krea2_hpu.krea2_fp8_linear(self.wv, x)
+            gate = krea2_hpu.krea2_fp8_linear(self.gate, x)
+        else:
+            q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
         q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
         k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
         v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
@@ -106,6 +117,8 @@ class Attention(nn.Module):
             for p in transformer_patches["attn1_output_patch"]:
                 out = p(out, extra_options)
 
+        if x.device.type == "hpu" and not krea2_hpu.krea2_opt_disabled():
+            return krea2_hpu.krea2_fp8_linear(self.wo, out * F.sigmoid(gate))
         return self.wo(out * F.sigmoid(gate))
 
 
@@ -158,6 +171,9 @@ class TextFusionTransformer(nn.Module):
         ])
 
     def forward(self, x, mask=None, transformer_options={}):
+        hpu_out = krea2_hpu.run_txtfusion_hpu(self, x, mask, transformer_options)
+        if hpu_out is not None:
+            return hpu_out
         b, l, n, d = x.shape
         x = x.reshape(b * l, n, d)
         for block in self.layerwise_blocks:
@@ -301,7 +317,19 @@ class SingleStreamDiT(nn.Module):
         img_ids[..., 2] = torch.arange(w, device=x.device, dtype=torch.float32)[None, :]
         return img, img_ids.reshape(1, h * w, 3).repeat(x.shape[0], 1, 1), h, w
 
-    def _forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
+    def preprocess_text(self, context, height, width, transformer_options={}):
+        unpacked = self._unpack_context(context)
+        txt = self.txtfusion(unpacked, mask=None, transformer_options=transformer_options)
+        txt = self.txtmlp(txt)
+        h_ = (height + self.patch - 1) // self.patch
+        w_ = (width + self.patch - 1) // self.patch
+        txtlen = txt.shape[1]
+        cos, sin = krea2_hpu.get_krea2_rope_cs(self.pe_embedder, txtlen, h_, w_, txt.device)
+        rope = {"cos": cos, "sin": sin, "shape": (h_, w_), "txtlen": txtlen}
+        return txt, rope
+
+    def _forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={},
+                 prepared_context=None, prepared_rope=None, **kwargs):
         transformer_options = transformer_options.copy()
         temporal = x.ndim == 5
         if temporal:
@@ -310,15 +338,13 @@ class SingleStreamDiT(nn.Module):
         bs, _, h_orig, w_orig = x.shape
         patch = self.patch
 
-        # context arrives as (B, seq, txtlayers*txtdim); reshape to (B, txtlayers, seq, txtdim).
-        context = self._unpack_context(context)
-
         img, imgpos, h_, w_ = self.process_img(x)
         img_tokens = img.shape[1]
         grids = [0]  # target and same-size references, which wrap together
         timestep_zero_index = None
         ref_method = kwargs.get("ref_latents_method", self.default_ref_method)
-        if ref_method is not None and ref_latents is not None and len(ref_latents) > 0:
+        has_refs = ref_method is not None and ref_latents is not None and len(ref_latents) > 0
+        if has_refs:
             ref_tokens = []
             ref_pos = []
             ref_num_tokens = []
@@ -348,14 +374,49 @@ class SingleStreamDiT(nn.Module):
             t0 = self.tmlp(timestep_embedding(torch.zeros_like(timesteps), self.tdim).unsqueeze(1).to(img.dtype))
             tvec = torch.cat((tvec, self.tproj(t0)), dim=0)
 
-        context = self.txtfusion(context, mask=None, transformer_options=transformer_options)
-        context = self.txtmlp(context)
+        patches = transformer_options.get("patches", {})
+        tiling = transformer_options.get("seamless_tiling")
+        static_inputs = (
+            not krea2_hpu.krea2_opt_disabled()
+            and not krea2_hpu.krea2_phase1_only()
+            and not comfy.model_management.in_training
+            and not torch.is_grad_enabled()
+            and not comfy.ops.has_forward_hooks(self)
+            and not has_refs
+            and timestep_zero_index is None
+            and attention_mask is None
+            and not tiling
+            and not any(transformer_options.get(name) for name in ("patches", "patches_replace", "wrappers", "callbacks", "optimized_attention_override"))
+        )
+        use_prepared = (
+            static_inputs
+            and prepared_context is not None
+            and isinstance(prepared_rope, dict)
+            and prepared_rope.get("shape") == (h_, w_)
+            and prepared_rope.get("txtlen") == context.shape[1]
+            and prepared_context.shape[0] == bs
+            and prepared_context.dtype == img.dtype
+            and prepared_context.device == img.device
+            and prepared_rope.get("cos") is not None
+            and prepared_rope.get("sin") is not None
+            and prepared_rope["cos"].device == img.device
+            and prepared_rope["sin"].device == img.device
+        )
+
+        if use_prepared:
+            context = prepared_context
+        else:
+            # context arrives as (B, seq, txtlayers*txtdim); reshape to (B, txtlayers, seq, txtdim).
+            context = self._unpack_context(context)
+            context = self.txtfusion(context, mask=None, transformer_options=transformer_options)
+            context = self.txtmlp(context)
 
         txtlen = context.shape[1]
         device = context.device
-        txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
+        txtpos = None
+        if not use_prepared:
+            txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
 
-        patches = transformer_options.get("patches", {})
         if "post_input" in patches:
             for p in patches["post_input"]:
                 out = p({"img": img, "txt": context, "img_ids": imgpos, "txt_ids": txtpos, "transformer_options": transformer_options})
@@ -367,15 +428,29 @@ class SingleStreamDiT(nn.Module):
         if timestep_zero_index is not None:
             timestep_zero_index += txtlen
 
-        # Position ids: text at 0, image at (0, h_idx, w_idx).
-        pos = torch.cat((txtpos, imgpos), dim=1)
-        del txtpos, imgpos
+        cos = sin = freqs = None
+        if use_prepared:
+            cos = prepared_rope["cos"]
+            sin = prepared_rope["sin"]
+        elif static_inputs and device.type == "hpu" and combined.dtype == torch.bfloat16:
+            cos, sin = krea2_hpu.get_krea2_rope_cs(self.pe_embedder, txtlen, h_, w_, device)
+        else:
+            # Position ids: text at 0, image at (0, h_idx, w_idx).
+            pos = torch.cat((txtpos, imgpos), dim=1)
+            freqs = self.pe_embedder(pos)
+            del pos
 
-        freqs = self.pe_embedder(pos)
-        del pos
+        def _ensure_freqs():
+            nonlocal freqs, txtpos
+            if freqs is None:
+                if txtpos is None:
+                    txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
+                pos = torch.cat((txtpos, imgpos), dim=1)
+                freqs = self.pe_embedder(pos)
+            return freqs
 
-        tiling = transformer_options.get("seamless_tiling")
         if tiling:
+            _ensure_freqs()
             # one key per position: a KV cache drops the reference tokens but keeps their keys
             transformer_options["torus"] = [torus_layout(freqs.shape[2], [(txtlen + g, 1) for g in grids], [(0, txtlen)], (1, h_, w_), tiling, freqs[0, 0, txtlen:txtlen + h_ * w_])]
 
@@ -384,11 +459,18 @@ class SingleStreamDiT(nn.Module):
         transformer_options["img_slice"] = [txtlen, combined.shape[1]]
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x.device, transformer_options)
         enable_graph = self.diffusion_graphs and not patches and "optimized_attention_override" not in transformer_options
+        pending_events = []
         for i, block in enumerate(self.blocks):
             transformer_options["block_index"] = i
             def core():
                 nonlocal combined
-                output = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
+                mode = None
+                if timestep_zero_index is None and attention_mask is None and cos is not None:
+                    mode = krea2_hpu.can_run_compiled_block(block, combined, transformer_options)
+                if mode is not None:
+                    output = krea2_hpu.run_compiled_block(block, combined, tvec, cos, sin, mode, pending_events)
+                else:
+                    output = block(combined, tvec, _ensure_freqs(), attention_mask, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
                 if comfy.model_management.in_training:
                     combined = output
                 else:
@@ -400,6 +482,7 @@ class SingleStreamDiT(nn.Module):
             )
 
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
+        del txtpos, imgpos
 
         with comfy.model_prefetch.pause_malloc_graph():
             final = self.last(combined, t)

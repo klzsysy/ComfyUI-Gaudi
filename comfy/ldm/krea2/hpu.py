@@ -1,0 +1,434 @@
+"""Gaudi2 HPU acceleration helpers for Krea2 SingleStreamDiT."""
+import contextlib
+from functools import lru_cache
+import os
+
+import torch
+import torch.nn.functional as F
+
+import comfy.model_management
+import comfy.ops
+import comfy.quant_ops
+
+_FusedSDPA = None
+if hasattr(torch, "hpu"):
+    try:
+        from habana_frameworks.torch.hpex.kernels import FusedSDPA as _FusedSDPA
+    except Exception:
+        _FusedSDPA = None
+
+_FORBIDDEN_OPTIONS = (
+    "patches",
+    "patches_replace",
+    "wrappers",
+    "callbacks",
+    "optimized_attention_override",
+    "torus",
+    "seamless_tiling",
+)
+
+
+def krea2_opt_disabled() -> bool:
+    return os.environ.get("COMFY_HPU_DISABLE_KREA2_OPT", "0") == "1"
+
+
+def krea2_strict_fp_mm() -> bool:
+    return os.environ.get("COMFY_HPU_KREA2_STRICT_FP_MM", "0") == "1"
+
+
+def krea2_phase1_only() -> bool:
+    return os.environ.get("COMFY_HPU_KREA2_PHASE1_ONLY", "0") == "1"
+
+
+def krea2_sdpa_softmax_mode() -> str:
+    mode = os.environ.get("COMFY_HPU_KREA2_SDPA_MODE", "None")
+    return mode if mode in ("None", "fast", "fp32") else "None"
+
+
+@lru_cache(maxsize=4)
+def _fp8_divisor(device_index: int) -> torch.Tensor:
+    return torch.tensor(240.0, dtype=torch.float32, device=torch.device("hpu", device_index))
+
+
+def pack_krea2_rope_cs(freqs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack EmbedND [B, 1, L, 64, 2, 2] freqs into Pairwise RoPE (cos, sin) [1, L, 1, 128] FP32."""
+    pe = freqs[:1, 0]
+    cos = torch.stack((pe[..., 0, 0], pe[..., 1, 1]), dim=-1).flatten(-2).unsqueeze(2).float().contiguous()
+    sin = torch.stack((-pe[..., 0, 1], pe[..., 1, 0]), dim=-1).flatten(-2).unsqueeze(2).float().contiguous()
+    return cos, sin
+
+
+@lru_cache(maxsize=32)
+def _cached_krea2_rope_cs(
+    txtlen: int,
+    h_: int,
+    w_: int,
+    dim: int,
+    theta: int,
+    axes_dim: tuple[int, ...],
+    device_type: str,
+    device_index: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from comfy.ldm.flux.layers import EmbedND
+
+    device = torch.device(device_type, device_index) if device_type == "hpu" else torch.device(device_type)
+    img_tokens = h_ * w_
+    pos = torch.zeros(1, txtlen + img_tokens, 3, device=device, dtype=torch.float32)
+    pos[0, txtlen:, 1] = torch.arange(h_, device=device, dtype=torch.float32).repeat_interleave(w_)
+    pos[0, txtlen:, 2] = torch.arange(w_, device=device, dtype=torch.float32).repeat(h_)
+    embedder = EmbedND(dim=dim, theta=theta, axes_dim=list(axes_dim))
+    freqs = embedder(pos)
+    return pack_krea2_rope_cs(freqs)
+
+
+def get_krea2_rope_cs(pe_embedder, txtlen: int, h_: int, w_: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else 0
+    return _cached_krea2_rope_cs(
+        int(txtlen),
+        int(h_),
+        int(w_),
+        int(pe_embedder.dim),
+        int(pe_embedder.theta),
+        tuple(int(a) for a in pe_embedder.axes_dim),
+        device.type,
+        dev_idx,
+    )
+
+
+def clear_rope_cache() -> None:
+    _cached_krea2_rope_cs.cache_clear()
+
+
+def _has_no_patches_or_hooks(linear) -> bool:
+    if getattr(linear, "weight_function", None) or getattr(linear, "bias_function", None):
+        return False
+    if getattr(linear, "weight_lowvram_function", None) is not None or getattr(linear, "bias_lowvram_function", None) is not None:
+        return False
+    if getattr(linear, "pre_quant_scale", None) is not None:
+        return False
+    if not isinstance(getattr(linear, "weight", None), comfy.quant_ops.QuantizedTensor):
+        return False
+    return True
+
+
+def is_eligible_fp8_linear(linear, allow_fp_mm_promote: bool = True, require_no_bias: bool = False) -> bool:
+    if getattr(linear, "layout_type", None) != "HPUFP8E4M3Layout":
+        return False
+    if getattr(linear, "_full_precision_mm", False) and (not allow_fp_mm_promote or krea2_strict_fp_mm()):
+        return False
+    if require_no_bias and getattr(linear, "bias", None) is not None:
+        return False
+    if require_no_bias and getattr(linear, "input_scale", None) is not None:
+        return False
+    return _has_no_patches_or_hooks(linear)
+
+
+def is_eligible_strict_bf16_linear(linear, require_no_bias: bool = True) -> bool:
+    if getattr(linear, "layout_type", None) != "HPUFP8E4M3Layout":
+        return False
+    if not getattr(linear, "_full_precision_mm", False):
+        return False
+    if require_no_bias and getattr(linear, "bias", None) is not None:
+        return False
+    return _has_no_patches_or_hooks(linear)
+
+
+def krea2_fp8_linear(linear, x: torch.Tensor, allow_fp_mm_promote: bool = True) -> torch.Tensor:
+    """Run per-row dynamic FP8 linear on HPU for eligible Krea2 HPUFP8E4M3Layout layers."""
+    if (
+        krea2_opt_disabled()
+        or x.device.type != "hpu"
+        or x.dtype not in (torch.bfloat16, torch.float32)
+        or x.requires_grad
+        or comfy.model_management.in_training
+        or not is_eligible_fp8_linear(linear, allow_fp_mm_promote=allow_fp_mm_promote)
+    ):
+        return linear(x)
+    with comfy.ops.CastBiasWeightContext(
+        linear,
+        x,
+        dtype=linear.weight.dtype,
+        bias_dtype=x.dtype,
+        offloadable=True,
+        compute_dtype=x.dtype,
+        want_requant=True,
+    ) as (weight, bias):
+        scale = getattr(linear, "input_scale", None)
+        if scale is not None:
+            scale = comfy.model_management.cast_to_device(scale, x.device, torch.float32) * 2.0
+        return comfy.quant_ops.hpu_fp8_linear(x, weight._qdata, weight._params.scale, bias, scale)
+
+
+def _rmsnorm_f32_weight(x: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
+    w = scale.float() + 1.0
+    return F.rms_norm(x.float(), (x.shape[-1],), weight=w, eps=eps).to(x.dtype)
+
+
+def _quantize_rows(flat: torch.Tensor, divisor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    scale = flat.abs().amax(-1, keepdim=True).float().clamp_min(1e-12) / divisor
+    q = torch.ops.hpu.cast_to_fp8_v2(flat, scale.reciprocal(), False, False, torch.float8_e4m3fn)[0]
+    return q, scale
+
+
+def _fp8_proj(qx: torch.Tensor, sx: torch.Tensor, w: torch.Tensor, sw: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    return torch.ops.hpu.fp8_gemm_v2(qx, False, w, True, None, out_dtype, sx, sw, None, False)
+
+
+def _bf16_dequant_proj(x: torch.Tensor, w: torch.Tensor, sw: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    return F.linear(x, w.to(out_dtype) * sw.to(out_dtype))
+
+
+def _krea2_pre_fp8(
+    x, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+    wq, sq, wk, sk, wv, sv, wg, sg,
+    qnorm_scale, knorm_scale, qnorm_eps, knorm_eps,
+    cos, sin, heads, kvheads,
+):
+    prescale, preshift, pregate, postscale, postshift, postgate = (tvec + mod_lin.to(tvec.dtype)).chunk(6, dim=-1)
+    h = (1.0 + prescale) * _rmsnorm_f32_weight(x, prenorm_scale, prenorm_eps) + preshift
+    bs, seqlen, dim = h.shape
+    hd = dim // heads
+    qx, sx = _quantize_rows(h.reshape(bs * seqlen, dim), divisor)
+    q = _fp8_proj(qx, sx, wq, sq, h.dtype).view(bs, seqlen, heads, hd)
+    k = _fp8_proj(qx, sx, wk, sk, h.dtype).view(bs, seqlen, kvheads, hd)
+    v = _fp8_proj(qx, sx, wv, sv, h.dtype).view(bs, seqlen, kvheads, hd)
+    gate = _fp8_proj(qx, sx, wg, sg, h.dtype).view(bs, seqlen, dim)
+    q = _rmsnorm_f32_weight(q, qnorm_scale, qnorm_eps)
+    k = _rmsnorm_f32_weight(k, knorm_scale, knorm_eps)
+    q = torch.ops.hpu.rotary_pos_embedding(q.float(), sin, cos, None, 0, 1).to(q.dtype)
+    k = torch.ops.hpu.rotary_pos_embedding(k.float(), sin, cos, None, 0, 1).to(k.dtype)
+    return q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous(), v.transpose(1, 2).contiguous(), gate, pregate, postscale, postshift, postgate
+
+
+def _krea2_post_fp8(
+    x, attn_out, gate, pregate, postscale, postshift, postgate,
+    postnorm_scale, postnorm_eps, divisor,
+    wo, so, w_mlp_gate, s_mlp_gate, w_mlp_up, s_mlp_up, w_mlp_down, s_mlp_down,
+):
+    bs, seqlen, dim = x.shape
+    gated = attn_out.transpose(1, 2).reshape(bs * seqlen, dim) * F.sigmoid(gate.reshape(bs * seqlen, dim))
+    qg, sg = _quantize_rows(gated, divisor)
+    wo_out = _fp8_proj(qg, sg, wo, so, x.dtype).view(bs, seqlen, dim)
+    mid = torch.addcmul(x, wo_out, pregate)
+    h2 = (1.0 + postscale) * _rmsnorm_f32_weight(mid, postnorm_scale, postnorm_eps) + postshift
+    q2, s2 = _quantize_rows(h2.reshape(bs * seqlen, dim), divisor)
+    g_mlp = _fp8_proj(q2, s2, w_mlp_gate, s_mlp_gate, x.dtype)
+    u_mlp = _fp8_proj(q2, s2, w_mlp_up, s_mlp_up, x.dtype)
+    act = F.silu(g_mlp) * u_mlp
+    qa, sa = _quantize_rows(act, divisor)
+    mlp_out = _fp8_proj(qa, sa, w_mlp_down, s_mlp_down, x.dtype).view(bs, seqlen, dim)
+    return torch.addcmul(mid, mlp_out, postgate)
+
+
+def _krea2_pre_strict(
+    x, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+    wq, sq, wk, sk, wv, sv, wg, sg,
+    qnorm_scale, knorm_scale, qnorm_eps, knorm_eps,
+    cos, sin, heads, kvheads,
+):
+    prescale, preshift, pregate, postscale, postshift, postgate = (tvec + mod_lin.to(tvec.dtype)).chunk(6, dim=-1)
+    h = (1.0 + prescale) * _rmsnorm_f32_weight(x, prenorm_scale, prenorm_eps) + preshift
+    bs, seqlen, dim = h.shape
+    hd = dim // heads
+    h2d = h.reshape(bs * seqlen, dim)
+    qx, sx = _quantize_rows(h2d, divisor)
+    q = _fp8_proj(qx, sx, wq, sq, h.dtype).view(bs, seqlen, heads, hd)
+    k = _fp8_proj(qx, sx, wk, sk, h.dtype).view(bs, seqlen, kvheads, hd)
+    v = _fp8_proj(qx, sx, wv, sv, h.dtype).view(bs, seqlen, kvheads, hd)
+    gate = _bf16_dequant_proj(h2d, wg, sg, h.dtype).view(bs, seqlen, dim)
+    q = _rmsnorm_f32_weight(q, qnorm_scale, qnorm_eps)
+    k = _rmsnorm_f32_weight(k, knorm_scale, knorm_eps)
+    q = torch.ops.hpu.rotary_pos_embedding(q.float(), sin, cos, None, 0, 1).to(q.dtype)
+    k = torch.ops.hpu.rotary_pos_embedding(k.float(), sin, cos, None, 0, 1).to(k.dtype)
+    return q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous(), v.transpose(1, 2).contiguous(), gate, pregate, postscale, postshift, postgate
+
+
+def _krea2_post_strict(
+    x, attn_out, gate, pregate, postscale, postshift, postgate,
+    postnorm_scale, postnorm_eps, divisor,
+    wo, so, w_mlp_gate, s_mlp_gate, w_mlp_up, s_mlp_up, w_mlp_down, s_mlp_down,
+):
+    bs, seqlen, dim = x.shape
+    gated = attn_out.transpose(1, 2).reshape(bs * seqlen, dim) * F.sigmoid(gate.reshape(bs * seqlen, dim))
+    wo_out = _bf16_dequant_proj(gated, wo, so, x.dtype).view(bs, seqlen, dim)
+    mid = torch.addcmul(x, wo_out, pregate)
+    h2 = (1.0 + postscale) * _rmsnorm_f32_weight(mid, postnorm_scale, postnorm_eps) + postshift
+    q2, s2 = _quantize_rows(h2.reshape(bs * seqlen, dim), divisor)
+    g_mlp = _fp8_proj(q2, s2, w_mlp_gate, s_mlp_gate, x.dtype)
+    u_mlp = _fp8_proj(q2, s2, w_mlp_up, s_mlp_up, x.dtype)
+    act = F.silu(g_mlp) * u_mlp
+    mlp_out = _bf16_dequant_proj(act, w_mlp_down, s_mlp_down, x.dtype).view(bs, seqlen, dim)
+    return torch.addcmul(mid, mlp_out, postgate)
+
+
+@lru_cache(maxsize=1)
+def _compiled_regions():
+    opts = {"force_static_compile": True}
+    return tuple(
+        torch.compile(fn, backend="hpu_backend", dynamic=None, options=opts)
+        for fn in (_krea2_pre_fp8, _krea2_post_fp8, _krea2_pre_strict, _krea2_post_strict)
+    )
+
+
+def can_run_compiled_block(block, x: torch.Tensor, transformer_options: dict) -> str | None:
+    if (
+        krea2_opt_disabled()
+        or krea2_phase1_only()
+        or _FusedSDPA is None
+        or x.device.type != "hpu"
+        or x.dtype != torch.bfloat16
+        or x.requires_grad
+        or torch.is_grad_enabled()
+        or comfy.model_management.in_training
+        or comfy.model_management.args.disable_comfy_compiler
+        or comfy.ops.has_forward_hooks(block)
+    ):
+        return None
+    if transformer_options and any(transformer_options.get(k) for k in _FORBIDDEN_OPTIONS):
+        return None
+    attn = block.attn
+    if attn.comfy_attention.method is not None or attn.heads % attn.kvheads != 0:
+        return None
+    mlp = block.mlp
+    fp8_always = (attn.wq, attn.wk, attn.wv, mlp.gate, mlp.up)
+    if not all(is_eligible_fp8_linear(m, allow_fp_mm_promote=False, require_no_bias=True) for m in fp8_always):
+        return None
+    promoted = (attn.gate, attn.wo, mlp.down)
+    if krea2_strict_fp_mm():
+        if all(is_eligible_strict_bf16_linear(m, require_no_bias=True) for m in promoted):
+            return "strict_fp_mm"
+        if all(is_eligible_fp8_linear(m, allow_fp_mm_promote=False, require_no_bias=True) for m in promoted):
+            return "fp8"
+        return None
+    if all(is_eligible_fp8_linear(m, allow_fp_mm_promote=True, require_no_bias=True) for m in promoted):
+        return "fp8"
+    return None
+
+
+def _enter_quant_weight(stack: contextlib.ExitStack, linear, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    weight, _ = stack.enter_context(
+        comfy.ops.CastBiasWeightContext(
+            linear,
+            x,
+            dtype=linear.weight.dtype,
+            bias_dtype=x.dtype,
+            compute_dtype=x.dtype,
+            offloadable=True,
+            want_requant=True,
+        )
+    )
+    return weight._qdata, weight._params.scale
+
+
+def run_compiled_block(
+    block,
+    x: torch.Tensor,
+    tvec: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    mode: str,
+    pending: list,
+) -> torch.Tensor:
+    if len(pending) == 2:
+        completed = pending.pop(0)
+        completed.synchronize()
+    else:
+        completed = torch.hpu.Event()
+
+    pre_fp8, post_fp8, pre_strict, post_strict = _compiled_regions()
+    if mode == "strict_fp_mm":
+        pre_fn, post_fn = pre_strict, post_strict
+    else:
+        pre_fn, post_fn = pre_fp8, post_fp8
+
+    attn = block.attn
+    mlp = block.mlp
+    divisor = _fp8_divisor(x.device.index if x.device.index is not None else 0)
+    seqlen = x.shape[1]
+
+    with contextlib.ExitStack() as stack:
+        pre_w = []
+        for lin in (attn.wq, attn.wk, attn.wv, attn.gate):
+            pre_w.extend(_enter_quant_weight(stack, lin, x))
+        mod_lin = comfy.model_management.cast_to(block.mod.lin, dtype=tvec.dtype, device=x.device)
+        prenorm_s = comfy.model_management.cast_to(block.prenorm.scale, dtype=torch.float32, device=x.device)
+        qnorm_s = comfy.model_management.cast_to(attn.qknorm.qnorm.scale, dtype=torch.float32, device=x.device)
+        knorm_s = comfy.model_management.cast_to(attn.qknorm.knorm.scale, dtype=torch.float32, device=x.device)
+        if seqlen > 1:
+            torch._dynamo.mark_dynamic(x, 1)
+            torch._dynamo.mark_dynamic(cos, 1)
+            torch._dynamo.mark_dynamic(sin, 1)
+        q, k, v, gate, pregate, postscale, postshift, postgate = pre_fn(
+            x, tvec, mod_lin, prenorm_s, float(block.prenorm.eps), divisor,
+            *pre_w, qnorm_s, knorm_s, float(attn.qknorm.qnorm.eps), float(attn.qknorm.knorm.eps),
+            cos, sin, attn.heads, attn.kvheads,
+        )
+
+    attn_out = _FusedSDPA.apply(q, k, v, None, 0.0, False, None, krea2_sdpa_softmax_mode(), False)
+
+    with contextlib.ExitStack() as stack:
+        post_w = []
+        for lin in (attn.wo, mlp.gate, mlp.up, mlp.down):
+            post_w.extend(_enter_quant_weight(stack, lin, x))
+        postnorm_s = comfy.model_management.cast_to(block.postnorm.scale, dtype=torch.float32, device=x.device)
+        if seqlen > 1:
+            torch._dynamo.mark_dynamic(attn_out, 2)
+            torch._dynamo.mark_dynamic(gate, 1)
+        out = post_fn(
+            x, attn_out, gate, pregate, postscale, postshift, postgate,
+            postnorm_s, float(block.postnorm.eps), divisor,
+            *post_w,
+        )
+
+    completed.record()
+    pending.append(completed)
+    return out
+
+
+def _run_txtfusion_attn_hpu(attn, x: torch.Tensor) -> torch.Tensor:
+    q = krea2_fp8_linear(attn.wq, x)
+    k = krea2_fp8_linear(attn.wk, x)
+    v = krea2_fp8_linear(attn.wv, x)
+    gate = krea2_fp8_linear(attn.gate, x)
+    bs, seqlen, _ = x.shape
+    q = q.view(bs, seqlen, attn.heads, attn.headdim).transpose(1, 2)
+    k = k.view(bs, seqlen, attn.kvheads, attn.headdim).transpose(1, 2)
+    v = v.view(bs, seqlen, attn.kvheads, attn.headdim).transpose(1, 2)
+    q, k = attn.qknorm(q, k)
+    out = _FusedSDPA.apply(q.contiguous(), k.contiguous(), v.contiguous(), None, 0.0, False, None, "None", False)
+    out = out.transpose(1, 2).reshape(bs, seqlen, -1)
+    return krea2_fp8_linear(attn.wo, out * F.sigmoid(gate))
+
+
+def run_txtfusion_hpu(txtfusion, x: torch.Tensor, mask, transformer_options: dict) -> torch.Tensor | None:
+    if (
+        mask is not None
+        or krea2_opt_disabled()
+        or krea2_phase1_only()
+        or _FusedSDPA is None
+        or x.device.type != "hpu"
+        or x.dtype != torch.bfloat16
+        or x.requires_grad
+        or torch.is_grad_enabled()
+        or comfy.model_management.in_training
+        or comfy.ops.has_forward_hooks(txtfusion)
+    ):
+        return None
+    if transformer_options and any(transformer_options.get(k) for k in _FORBIDDEN_OPTIONS):
+        return None
+    for block in (*txtfusion.layerwise_blocks, *txtfusion.refiner_blocks):
+        if block.attn.comfy_attention.method is not None or block.attn.heads % block.attn.kvheads != 0:
+            return None
+
+    b, l, n, d = x.shape
+    h = x.reshape(b * l, n, d)
+    for block in txtfusion.layerwise_blocks:
+        hc = h.contiguous()
+        hc = hc + _run_txtfusion_attn_hpu(block.attn, block.prenorm(hc))
+        h = hc + block.mlp(block.postnorm(hc))
+    h = h.view(b, l, n, d).transpose(2, 3)
+    h = txtfusion.projector(h).squeeze(-1)
+    for block in txtfusion.refiner_blocks:
+        h = h + _run_txtfusion_attn_hpu(block.attn, block.prenorm(h))
+        h = h + block.mlp(block.postnorm(h))
+    return h

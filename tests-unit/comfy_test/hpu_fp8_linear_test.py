@@ -38,8 +38,9 @@ def test_repack_and_reload():
 
 def test_explicit_full_precision():
     layer = load_layer(layer_state(), full_precision=True)
-    assert layer.layout_type == 'TensorCoreFP8E4M3Layout'
-    assert layer._full_precision_mm
+    assert layer.layout_type == 'HPUFP8E4M3Layout'
+    assert layer._full_precision_mm is True
+    assert layer.weight._qdata.float().abs().max() <= 240
 
 
 def test_weight_update_uses_safe_range():
