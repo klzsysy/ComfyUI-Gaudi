@@ -105,6 +105,7 @@ def krea2_env(monkeypatch):
     monkeypatch.delenv("COMFY_HPU_KREA2_PHASE1_ONLY", raising=False)
     monkeypatch.setenv("COMFY_HPU_KREA2_SDPA_MODE", "None")
     monkeypatch.setenv("COMFY_HPU_KREA2_DISABLE_RMW_ATTN", "0")
+    monkeypatch.setenv("COMFY_HPU_KREA2_DISABLE_TPC_KERNELS", "0")
     monkeypatch.setattr(model_management, "in_training", False)
     monkeypatch.setattr(args, "disable_comfy_compiler", False)
     krea2_hpu.clear_rope_cache()
@@ -657,3 +658,315 @@ def test_phase3_extreme_qknorm_block_fallback(krea2_env, monkeypatch):
         block.attn.qknorm.qnorm.scale = torch.nn.Parameter(torch.full_like(block.attn.qknorm.qnorm.scale, 0.05), requires_grad=False)
         block.attn.qknorm.knorm.scale = torch.nn.Parameter(torch.full_like(block.attn.qknorm.knorm.scale, 0.05), requires_grad=False)
         assert krea2_hpu.can_use_rmw_attention(block, x)
+
+
+def _require_krea2_tpc():
+    from comfy.text_encoders import hpu_qwen35_tpc as tpc
+
+    if not tpc.available:
+        pytest.skip("Krea2 TPC library not built / not in GC_KERNEL_PATH")
+    return tpc
+
+
+@pytest.mark.parametrize("has_res", [0, 1])
+@pytest.mark.parametrize("dim", [512, 6144])
+def test_phase4_tpc_res_adaln_quant_parity(krea2_env, has_res, dim):
+    tpc = _require_krea2_tpc()
+    rows = 128
+    torch.manual_seed(1400 + dim + has_res)
+    x = torch.randn(rows, dim, dtype=torch.bfloat16, device="hpu") * 0.8
+    res = torch.randn(rows, dim, dtype=torch.bfloat16, device="hpu") * 0.5
+    gate = torch.randn(dim, dtype=torch.bfloat16, device="hpu") * 0.3
+    eff_scale = torch.randn(dim, dtype=torch.bfloat16, device="hpu") * 0.3 + 1.0
+    shift = torch.randn(dim, dtype=torch.bfloat16, device="hpu") * 0.2
+    eps = 1e-5
+    with torch.inference_mode():
+        ox, oq, os_ = tpc.krea2_res_adaln_quant(x, res, gate, eff_scale, shift, has_res, eps)
+        mid = (x.cpu().float() + res.cpu().float() * gate.cpu().float()) if has_res else x.cpu().float()
+        if has_res:
+            mid_bf = mid.to(torch.bfloat16).float()
+            ox_rr = float((ox.cpu().float() - mid_bf).norm() / mid_bf.norm())
+            assert ox_rr < 2e-3
+        else:
+            assert tuple(ox.shape) == (1, 1)
+        h_ref = F.rms_norm(mid, (dim,), eps=eps) * eff_scale.cpu().float() + shift.cpu().float()
+        got_d = oq.cpu().float() * os_.cpu().unsqueeze(-1)
+        assert torch.isfinite(got_d).all()
+        rr = float((got_d - h_ref).norm() / h_ref.norm())
+        cos = float(F.cosine_similarity(got_d.flatten(), h_ref.flatten(), dim=0))
+        assert rr < 0.035, f"has_res={has_res} dim={dim} rrmse={rr:.5f}"
+        assert cos > 0.999, f"has_res={has_res} dim={dim} cos={cos:.6f}"
+
+
+@pytest.mark.parametrize(
+    "seqlen,heads,kvheads,pad_align",
+    [
+        (16, 48, 12, 256),
+        (17, 48, 12, 256),
+        (256, 48, 12, 256),
+        (1400, 48, 12, 1),
+        (1400, 48, 12, 256),
+        (33, 5, 3, 256),
+    ],
+)
+def test_phase4_tpc_gqa_qk_rope_parity(krea2_env, seqlen, heads, kvheads, pad_align):
+    tpc = _require_krea2_tpc()
+    torch.manual_seed(2400 + seqlen + heads * 7 + pad_align)
+    q = torch.randn(seqlen, heads * 128, dtype=torch.bfloat16, device="hpu")
+    k = torch.randn(seqlen, kvheads * 128, dtype=torch.bfloat16, device="hpu")
+    qw = torch.randn(128, dtype=torch.bfloat16, device="hpu") * 0.2
+    kw = torch.randn(128, dtype=torch.bfloat16, device="hpu") * 0.2
+    ang = torch.randn(seqlen, 64, dtype=torch.float32, device="hpu")
+    pe = torch.cat((torch.cos(ang), torch.sin(ang)), dim=-1).contiguous()
+    eps, q_scale = 1e-5, 0.5
+    with torch.inference_mode():
+        gq, gk = tpc.krea2_gqa_qk_rope_fp8(q, k, qw, kw, pe, heads, kvheads, pad_align, eps, q_scale)
+        k_pad = ((seqlen + pad_align - 1) // pad_align) * pad_align
+        assert tuple(gq.shape) == (heads, seqlen, 128)
+        assert tuple(gk.shape) == (kvheads, k_pad, 128)
+        assert torch.isfinite(gq.cpu().float()).all() and torch.isfinite(gk.cpu().float()).all()
+        qf = q.cpu().view(seqlen, heads, 128).float()
+        kf = k.cpu().view(seqlen, kvheads, 128).float()
+        qn = qf * torch.rsqrt((qf * qf).mean(-1, keepdim=True) + eps) * ((qw.cpu().float() + 1.0) * q_scale)
+        kn = kf * torch.rsqrt((kf * kf).mean(-1, keepdim=True) + eps) * (kw.cpu().float() + 1.0)
+        c = pe.cpu()[:, :64].unsqueeze(1)
+        s = pe.cpu()[:, 64:].unsqueeze(1)
+        qe, qo = qn[..., 0::2], qn[..., 1::2]
+        ke, ko = kn[..., 0::2], kn[..., 1::2]
+        rq = torch.stack((qe * c - qo * s, qo * c + qe * s), dim=-1).flatten(-2).transpose(0, 1)
+        rk = torch.stack((ke * c - ko * s, ko * c + ke * s), dim=-1).flatten(-2).transpose(0, 1)
+        q_rr = float((gq.cpu().float() - rq).norm() / rq.norm())
+        k_rr = float((gk[:, :seqlen].cpu().float() - rk).norm() / rk.norm())
+        assert q_rr < 3e-3 and k_rr < 3e-3, f"q_rr={q_rr:.6f} k_rr={k_rr:.6f}"
+        if k_pad > seqlen:
+            assert float(gk[:, seqlen:].cpu().abs().max()) == 0.0
+
+
+@pytest.mark.parametrize("seqlen", [16, 256, 1400])
+def test_phase4_tpc_gqa_v_quant_bit_exact(krea2_env, seqlen):
+    tpc = _require_krea2_tpc()
+    kvheads = 12
+    k_pad = ((seqlen + 255) // 256) * 256
+    torch.manual_seed(3400 + seqlen)
+    v = torch.randn(seqlen, kvheads * 128, dtype=torch.bfloat16, device="hpu") * 2.0
+    v_scales_1d = (v.view(seqlen, kvheads, 128).abs().amax(dim=(0, 2)).float().clamp_min(1e-12) / 240.0)
+    v_scales = v_scales_1d.unsqueeze(-1).expand(kvheads, 64).contiguous()
+    with torch.inference_mode():
+        got = tpc.krea2_gqa_v_quant_fp8(v, v_scales, kvheads, 8)
+        assert tuple(got.shape) == (kvheads, k_pad // 2, 256)
+        vh = v.view(seqlen, kvheads, 128).transpose(0, 1)
+        if k_pad > seqlen:
+            z = torch.zeros((kvheads, k_pad - seqlen, 128), dtype=torch.bfloat16, device="hpu")
+            vh = torch.cat((vh, z), dim=1)
+        inv_s_bf = (1.0 / v_scales_1d).to(torch.bfloat16).view(kvheads, 1, 1)
+        v_scaled = vh * inv_s_bf
+        v_fp8_lin = torch.ops.hpu.cast_to_fp8_v2(
+            v_scaled, torch.tensor(1.0, dtype=torch.float32, device="hpu"), False, False, torch.float8_e4m3fn
+        )[0]
+        ref = krea2_hpu._permute_v_all_lanes(v_fp8_lin.view(kvheads, k_pad // 256, 2, 128, 128))
+        diff = (got.view(kvheads, k_pad, 128).view(torch.uint8).cpu().int() - ref.view(torch.uint8).cpu().int()).abs()
+        assert int(diff.max().item()) == 0, f"seqlen={seqlen} max_u8_diff={int(diff.max().item())}"
+
+
+@pytest.mark.parametrize("has_sum", [0, 1])
+@pytest.mark.parametrize("heads,kvheads,gate_amp", [(4, 1, 3.0), (48, 12, 3.0), (48, 12, 15.0)])
+def test_phase4_tpc_hnd_gate_quant_parity(krea2_env, has_sum, heads, kvheads, gate_amp):
+    tpc = _require_krea2_tpc()
+    rows = 128
+    stat_stride = 128
+    gqa = heads // kvheads
+    torch.manual_seed(4400 + heads + has_sum + int(gate_amp))
+    attn = torch.randn(heads, rows, 128, dtype=torch.bfloat16, device="hpu")
+    gate = torch.randn(rows, heads * 128, dtype=torch.bfloat16, device="hpu") * gate_amp
+    vs = torch.rand(kvheads, 64, dtype=torch.float32, device="hpu") * 0.05 + 0.001
+    sm = torch.rand(heads, stat_stride, dtype=torch.float32, device="hpu") * 200.0 + 1.0
+    with torch.inference_mode():
+        oq, os_ = tpc.krea2_hnd_gate_quant_fp8(attn, gate, vs, sm, heads, kvheads, has_sum)
+        af = attn.cpu().transpose(0, 1).reshape(rows, heads, 128).double()
+        gf = gate.cpu().view(rows, heads, 128).double()
+        y = af * torch.sigmoid(gf)
+        if has_sum:
+            vs_h = vs.cpu()[:, 0].double().repeat_interleave(gqa).view(1, heads, 1)
+            sm_h = sm.cpu()[:, :rows].transpose(0, 1).double().clamp_min(1e-12).view(rows, heads, 1)
+            y = y * (vs_h / sm_h)
+        y = y.reshape(rows, heads * 128)
+        rs = y.abs().amax(-1).clamp_min(1e-12) / 240.0
+        got_d = oq.cpu().float() * os_.cpu().unsqueeze(-1)
+        assert torch.isfinite(got_d).all()
+        rr = float((got_d - y.float()).norm() / y.float().norm())
+        cos = float(F.cosine_similarity(got_d.flatten(), y.float().flatten(), dim=0))
+        sr = float(((os_.cpu() - rs.float()).abs() / rs.float().clamp_min(1e-12)).max())
+        assert rr < 0.035, f"has_sum={has_sum} heads={heads} amp={gate_amp} rrmse={rr:.5f}"
+        assert cos > 0.999 and sr < 0.02, f"cos={cos:.6f} scale_max_rel={sr:.4%}"
+
+
+def test_phase4_residual_chain_with_fallback_block(krea2_env):
+    _require_krea2_tpc()
+    b0 = _make_block(features=512, heads=4, kvheads=1, multiplier=2, device="hpu")
+    b1 = _make_block(features=512, heads=4, kvheads=1, multiplier=2, device="hpu")
+    b2 = _make_block(features=512, heads=4, kvheads=1, multiplier=2, device="hpu")
+    embedder = EmbedND(dim=128, theta=1000, axes_dim=[32, 48, 48])
+    seqlen, h_, w_ = 1400, 16, 64
+    txtlen = seqlen - h_ * w_
+    torch.manual_seed(5400)
+    x = torch.randn(1, seqlen, 512, device="hpu", dtype=torch.bfloat16) * 0.4
+    tvec = torch.randn(1, 1, 6 * 512, device="hpu", dtype=torch.bfloat16) * 0.1
+    pos = torch.zeros(1, seqlen, 3, device="hpu", dtype=torch.float32)
+    pos[:, txtlen:, 1] = torch.arange(h_, device="hpu", dtype=torch.float32).repeat_interleave(w_)
+    pos[:, txtlen:, 2] = torch.arange(w_, device="hpu", dtype=torch.float32).repeat(h_)
+    freqs = embedder(pos)
+    cos, sin, pe_cs = krea2_hpu.get_krea2_rope_tables(embedder, txtlen, h_, w_, torch.device("hpu"))
+    with torch.inference_mode():
+        # Reference eager 3-block pass
+        ref = b2(b1(b0(x, tvec, freqs, None), tvec, freqs, None), tvec, freqs, None)
+        # TPC b0 (deferred) -> flush -> fallback b1 (non-TPC) -> TPC b2 (deferred) -> final flush
+        pending = []
+        assert krea2_hpu.can_use_tpc_kernels(b0, x, "fp8", pe_cs)
+        _, deferred = krea2_hpu.run_compiled_block_tpc(b0, x, tvec, pe_cs, pending, deferred_res=None, allow_defer=True)
+        mid = krea2_hpu.flush_deferred_residual(deferred)
+        mid = b1(mid, tvec, freqs, None)
+        _, deferred2 = krea2_hpu.run_compiled_block_tpc(b2, mid, tvec, pe_cs, pending, deferred_res=None, allow_defer=True)
+        got = krea2_hpu.flush_deferred_residual(deferred2)
+        for ev in pending:
+            ev.synchronize()
+        assert torch.isfinite(got.cpu().float()).all()
+        rel = float((got.cpu().float() - ref.cpu().float()).norm() / ref.cpu().float().norm())
+        assert rel < 0.06, f"chain-with-fallback rel={rel:.5f}"
+
+        # Pure 3-block TPC chained pass (b0 -> b1 -> b2 -> flush)
+        _, d0 = krea2_hpu.run_compiled_block_tpc(b0, x, tvec, pe_cs, pending, deferred_res=None, allow_defer=True)
+        _, d1 = krea2_hpu.run_compiled_block_tpc(b1, x, tvec, pe_cs, pending, deferred_res=d0, allow_defer=True)
+        _, d2 = krea2_hpu.run_compiled_block_tpc(b2, x, tvec, pe_cs, pending, deferred_res=d1, allow_defer=True)
+        got_c = krea2_hpu.flush_deferred_residual(d2)
+        for ev in pending:
+            ev.synchronize()
+        assert torch.isfinite(got_c.cpu().float()).all()
+        rel_c = float((got_c.cpu().float() - ref.cpu().float()).norm() / ref.cpu().float().norm())
+        assert rel_c < 0.06, f"pure-chain rel={rel_c:.5f}"
+
+
+def test_dynamo_explain_zero_graph_breaks_phase4(krea2_env):
+    _require_krea2_tpc()
+    block = _make_block(features=512, heads=4, kvheads=1, multiplier=2, device="hpu")
+    seqlen, dim, heads, kvheads = 1400, 512, 4, 1
+    stat_stride = ((seqlen + 31) // 32) * 32
+    x2d = torch.randn(seqlen, dim, device="hpu", dtype=torch.bfloat16) * 0.5
+    p_mid = torch.randn(seqlen, dim, device="hpu", dtype=torch.bfloat16) * 0.5
+    p_mlp = torch.randn(seqlen, dim, device="hpu", dtype=torch.bfloat16) * 0.5
+    p_gate = torch.randn(dim, device="hpu", dtype=torch.bfloat16) * 0.2
+    tvec = torch.randn(1, 1, 6 * dim, device="hpu", dtype=torch.bfloat16) * 0.1
+    mod_lin = block.mod.lin
+    prenorm_s = block.prenorm.scale.to(torch.bfloat16).contiguous()
+    postnorm_s = block.postnorm.scale.to(torch.bfloat16).contiguous()
+    qnorm_s = block.attn.qknorm.qnorm.scale.to(torch.bfloat16).contiguous()
+    knorm_s = block.attn.qknorm.knorm.scale.to(torch.bfloat16).contiguous()
+    divisor = krea2_hpu._fp8_divisor(0)
+    pe_cs = torch.randn(seqlen, 128, device="hpu", dtype=torch.float32)
+
+    with torch.inference_mode():
+        pre_w = (
+            block.attn.wq.weight._qdata, block.attn.wq.weight._params.scale,
+            block.attn.wk.weight._qdata, block.attn.wk.weight._params.scale,
+            block.attn.wv.weight._qdata, block.attn.wv.weight._params.scale,
+            block.attn.gate.weight._qdata, block.attn.gate.weight._params.scale,
+        )
+        init_args = (x2d, tvec, mod_lin, prenorm_s, 1e-5, divisor, *pre_w, qnorm_s, knorm_s, 1e-5, pe_cs, heads, kvheads)
+        chain_args = (p_mid, p_mlp, p_gate, tvec, mod_lin, prenorm_s, 1e-5, divisor, *pre_w, qnorm_s, knorm_s, 1e-5, pe_cs, heads, kvheads)
+        for fn in (krea2_hpu._krea2_pre_tpc_rmw_init, krea2_hpu._krea2_pre_tpc_sdpa_init):
+            exp = torch._dynamo.explain(fn)(*init_args)
+            assert exp.graph_break_count == 0, f"{fn.__name__} breaks={exp.break_reasons}"
+        for fn in (krea2_hpu._krea2_pre_tpc_rmw_chain, krea2_hpu._krea2_pre_tpc_sdpa_chain):
+            exp = torch._dynamo.explain(fn)(*chain_args)
+            assert exp.graph_break_count == 0, f"{fn.__name__} breaks={exp.break_reasons}"
+
+        x_cur, _, _, _, v_scales, gate, pregate, postscale, postshift, postgate = krea2_hpu._krea2_pre_tpc_rmw_init(*init_args)
+        o0 = torch.randn(heads, seqlen, 128, device="hpu", dtype=torch.bfloat16)
+        s0 = torch.rand(heads, stat_stride, device="hpu", dtype=torch.float32) + 1.0
+        m0 = torch.randn(heads, stat_stride, device="hpu", dtype=torch.float32)
+        post_w = (
+            postnorm_s, 1e-5, divisor,
+            block.attn.wo.weight._qdata, block.attn.wo.weight._params.scale,
+            block.mlp.gate.weight._qdata, block.mlp.gate.weight._params.scale,
+            block.mlp.up.weight._qdata, block.mlp.up.weight._params.scale,
+            block.mlp.down.weight._qdata, block.mlp.down.weight._params.scale,
+            heads, kvheads,
+        )
+        exp1 = torch._dynamo.explain(krea2_hpu._krea2_post_tpc_rmw_1blk)(x_cur, o0, s0, v_scales, gate, pregate, postscale, postshift, postgate, *post_w)
+        assert exp1.graph_break_count == 0, f"_krea2_post_tpc_rmw_1blk breaks={exp1.break_reasons}"
+        exp2 = torch._dynamo.explain(krea2_hpu._krea2_post_tpc_rmw_2blk)(x_cur, o0, s0, m0, o0, s0, m0, v_scales, gate, pregate, postscale, postshift, postgate, *post_w)
+        assert exp2.graph_break_count == 0, f"_krea2_post_tpc_rmw_2blk breaks={exp2.break_reasons}"
+        exp_s = torch._dynamo.explain(krea2_hpu._krea2_post_tpc_sdpa)(
+            x_cur, o0, krea2_hpu._dummy_v_scales(0, kvheads), krea2_hpu._dummy_sum_in(0, heads),
+            gate, pregate, postscale, postshift, postgate, *post_w,
+        )
+        assert exp_s.graph_break_count == 0, f"_krea2_post_tpc_sdpa breaks={exp_s.break_reasons}"
+
+
+def test_phase4_dynamic_seqlen_sweep(krea2_env):
+    _require_krea2_tpc()
+    block = _make_block(features=512, heads=4, kvheads=1, multiplier=2, device="hpu")
+    embedder = EmbedND(dim=128, theta=1000, axes_dim=[32, 48, 48])
+    seq_cases = [1400, 1534, 1535, 1536, 1791, 1792, 2048, 14592]
+    with torch.inference_mode(), warnings.catch_warnings(record=True) as ws:
+        warnings.simplefilter("always")
+        for seqlen in seq_cases:
+            h_, w_ = 16, 64
+            txtlen = seqlen - h_ * w_
+            torch.manual_seed(6400 + seqlen)
+            x = torch.randn(1, seqlen, 512, device="hpu", dtype=torch.bfloat16) * 0.4
+            tvec = torch.randn(1, 1, 6 * 512, device="hpu", dtype=torch.bfloat16) * 0.1
+            _, _, pe_cs = krea2_hpu.get_krea2_rope_tables(embedder, txtlen, h_, w_, torch.device("hpu"))
+            assert krea2_hpu.can_use_tpc_kernels(block, x, "fp8", pe_cs)
+            pending = []
+            got, _ = krea2_hpu.run_compiled_block_tpc(block, x, tvec, pe_cs, pending, deferred_res=None, allow_defer=False)
+            for ev in pending:
+                ev.synchronize()
+            assert got.shape == x.shape and torch.isfinite(got.cpu().float()).all()
+            if seqlen in (1400, 1535, 1536, 14592):
+                pos = torch.zeros(1, seqlen, 3, device="hpu", dtype=torch.float32)
+                pos[:, txtlen:, 1] = torch.arange(h_, device="hpu", dtype=torch.float32).repeat_interleave(w_)
+                pos[:, txtlen:, 2] = torch.arange(w_, device="hpu", dtype=torch.float32).repeat(h_)
+                ref = block(x, tvec, embedder(pos), None)
+                rel = float((got.cpu().float() - ref.cpu().float()).norm() / ref.cpu().float().norm())
+                assert rel < 0.055, f"phase4 seqlen={seqlen} rel={rel:.5f}"
+
+        bad_warns = [
+            str(w.message)
+            for w in ws
+            if "recompile_limit" in str(w.message).lower() or "batch_as_strided" in str(w.message).lower()
+        ]
+        assert bad_warns == [], f"Unexpected Dynamo warnings: {bad_warns}"
+
+
+def test_phase4_env_fallbacks_and_bs2(krea2_env, monkeypatch):
+    _require_krea2_tpc()
+    block = _make_block(features=512, heads=4, kvheads=1, multiplier=2, device="hpu")
+    embedder = EmbedND(dim=128, theta=1000, axes_dim=[32, 48, 48])
+    seqlen, h_, w_ = 1536, 16, 64
+    txtlen = seqlen - h_ * w_
+    x1 = torch.randn(1, seqlen, 512, device="hpu", dtype=torch.bfloat16) * 0.4
+    x2 = torch.randn(2, seqlen, 512, device="hpu", dtype=torch.bfloat16) * 0.4
+    tvec1 = torch.randn(1, 1, 6 * 512, device="hpu", dtype=torch.bfloat16) * 0.1
+    _, _, pe_cs = krea2_hpu.get_krea2_rope_tables(embedder, txtlen, h_, w_, torch.device("hpu"))
+
+    with torch.inference_mode():
+        assert krea2_hpu.can_use_tpc_kernels(block, x1, "fp8", pe_cs)
+        assert not krea2_hpu.can_use_tpc_kernels(block, x2, "fp8", pe_cs)
+        assert not krea2_hpu.can_use_tpc_kernels(block, x1, "strict_fp_mm", pe_cs)
+
+        monkeypatch.setenv("COMFY_HPU_KREA2_DISABLE_TPC_KERNELS", "1")
+        assert not krea2_hpu.can_use_tpc_kernels(block, x1, "fp8", pe_cs)
+        monkeypatch.setenv("COMFY_HPU_KREA2_DISABLE_TPC_KERNELS", "0")
+
+        orig_tpc = krea2_hpu._hpu_tpc
+        monkeypatch.setattr(krea2_hpu, "_hpu_tpc", None)
+        assert not krea2_hpu.can_use_tpc_kernels(block, x1, "fp8", pe_cs)
+        monkeypatch.setattr(krea2_hpu, "_hpu_tpc", orig_tpc)
+
+        monkeypatch.setenv("COMFY_HPU_KREA2_DISABLE_RMW_ATTN", "1")
+        monkeypatch.setattr(hpu_attention, "rmw_gqa_fp8_expmax_attention_prepared", lambda *a, **kw: pytest.fail("must bypass RMW"))
+        pending = []
+        got, _ = krea2_hpu.run_compiled_block_tpc(block, x1, tvec1, pe_cs, pending, deferred_res=None, allow_defer=False)
+        for ev in pending:
+            ev.synchronize()
+        assert got.shape == x1.shape and torch.isfinite(got.cpu().float()).all()

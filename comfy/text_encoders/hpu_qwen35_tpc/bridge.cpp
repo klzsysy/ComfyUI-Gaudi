@@ -562,6 +562,102 @@ static std::tuple<at::Tensor, at::Tensor> exec_qwen3vl_sample_step(
     return {r[0], r[1]};
 }
 
+static habana::PartialOutputMetaDataVector meta_krea2_res_adaln_q(const at::Stack& s) {
+    auto x = s.at(0).toTensor();
+    int64_t has_res = s.at(5).toInt();
+    return {
+        {at::kBFloat16, has_res ? std::vector<int64_t>{x.size(0), x.size(1)} : std::vector<int64_t>{1, 1}},
+        {at::kFloat8_e4m3fn, {x.size(0), x.size(1)}},
+        {at::kFloat, {x.size(0)}},
+    };
+}
+static std::shared_ptr<void> fill_krea2_res_adaln_q(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(Krea2ResAdalnParams);
+    params->has_res = static_cast<int32_t>(s.at(5).toInt());
+    params->eps = static_cast<float>(s.at(6).toDouble());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor, at::Tensor> exec_krea2_res_adaln_q(
+    const at::Tensor& x, const at::Tensor& res, const at::Tensor& gate,
+    const at::Tensor& eff_scale, const at::Tensor& shift,
+    int64_t has_res, double eps) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::comfy_krea2_res_adaln_quant");
+    auto r = op.execute({x, res, gate, eff_scale, shift, has_res, eps});
+    return {r[0], r[1], r[2]};
+}
+
+static habana::PartialOutputMetaDataVector meta_krea2_gqa_qk_rope(const at::Stack& s) {
+    auto q = s.at(0).toTensor();
+    int64_t L = q.size(0);
+    int64_t heads = s.at(5).toInt();
+    int64_t kvheads = s.at(6).toInt();
+    int64_t pa = s.at(7).toInt();
+    int64_t k_pad = ((L + pa - 1) / pa) * pa;
+    return {
+        {at::kBFloat16, {heads, L, 128}},
+        {at::kBFloat16, {kvheads, k_pad, 128}},
+    };
+}
+static std::shared_ptr<void> fill_krea2_gqa_qk_rope(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(Krea2GqaQkRopeParams);
+    params->heads = static_cast<int32_t>(s.at(5).toInt());
+    params->kvheads = static_cast<int32_t>(s.at(6).toInt());
+    params->pad_align = static_cast<int32_t>(s.at(7).toInt());
+    params->eps = static_cast<float>(s.at(8).toDouble());
+    params->q_scale = static_cast<float>(s.at(9).toDouble());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_krea2_gqa_qk_rope(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& qn_w, const at::Tensor& kn_w, const at::Tensor& pe_cs,
+    int64_t heads, int64_t kvheads, int64_t pad_align, double eps, double q_scale) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::comfy_krea2_gqa_qk_rope_fp8");
+    auto r = op.execute({q, k, qn_w, kn_w, pe_cs, heads, kvheads, pad_align, eps, q_scale});
+    return {r[0], r[1]};
+}
+
+static habana::PartialOutputMetaDataVector meta_krea2_gqa_v_quant(const at::Stack& s) {
+    auto v = s.at(0).toTensor();
+    int64_t L = v.size(0);
+    int64_t kvheads = s.at(2).toInt();
+    int64_t k_pad = ((L + 255) / 256) * 256;
+    return {{at::kFloat8_e4m3fn, {kvheads, k_pad / 2, 256}}};
+}
+static std::shared_ptr<void> fill_krea2_gqa_v_quant(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(Krea2GqaVQuantParams);
+    params->kvheads = static_cast<int32_t>(s.at(2).toInt());
+    params->chunks = static_cast<int32_t>(s.at(3).toInt());
+    return params;
+}
+static at::Tensor exec_krea2_gqa_v_quant(
+    const at::Tensor& v, const at::Tensor& v_scales, int64_t kvheads, int64_t chunks) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::comfy_krea2_gqa_v_quant_fp8");
+    return op.execute({v, v_scales, kvheads, chunks})[0];
+}
+
+static habana::PartialOutputMetaDataVector meta_krea2_hnd_gate_quant(const at::Stack& s) {
+    auto a = s.at(0).toTensor();
+    int64_t rows = a.size(1);
+    int64_t heads = s.at(4).toInt();
+    return {
+        {at::kFloat8_e4m3fn, {rows, heads * 128}},
+        {at::kFloat, {rows}},
+    };
+}
+static std::shared_ptr<void> fill_krea2_hnd_gate_quant(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(Krea2HndGateQuantParams);
+    params->heads = static_cast<int32_t>(s.at(4).toInt());
+    params->kvheads = static_cast<int32_t>(s.at(5).toInt());
+    params->has_sum = static_cast<int32_t>(s.at(6).toInt());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_krea2_hnd_gate_quant(
+    const at::Tensor& attn, const at::Tensor& gate, const at::Tensor& head_scales, const at::Tensor& sum_in,
+    int64_t heads, int64_t kvheads, int64_t has_sum) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::comfy_krea2_hnd_gate_quant_fp8");
+    auto r = op.execute({attn, gate, head_scales, sum_in, heads, kvheads, has_sum});
+    return {r[0], r[1]};
+}
+
 TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
     lib.def("comfy_qwen35_topk_s1(Tensor logits, Tensor pen_mask, Tensor anc_toks, int has_pen, float pres_pen, float rep_pen) -> Tensor");
     habana::custom_op::registerUserCustomOp("custom_op::comfy_qwen35_topk_s1", "comfy_topk_s1_bmax", meta_topk_s1, fill_topk_s1);
@@ -646,6 +742,18 @@ TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
 
     lib.def("comfy_qwen3vl_sample_step(Tensor top_vals, Tensor top_idx, Tensor rand_u, Tensor pos_in, int do_sample, float temperature, float top_p, float min_p) -> (Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::comfy_qwen3vl_sample_step", "comfy_qwen3vl_sample_step_i32", meta_qwen3vl_sample_step, fill_qwen3vl_sample_step);
+
+    lib.def("comfy_krea2_res_adaln_quant(Tensor x, Tensor res, Tensor gate, Tensor eff_scale, Tensor shift, int has_res, float eps) -> (Tensor, Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::comfy_krea2_res_adaln_quant", "comfy_krea2_res_adaln_quant_fp8", meta_krea2_res_adaln_q, fill_krea2_res_adaln_q);
+
+    lib.def("comfy_krea2_gqa_qk_rope_fp8(Tensor q, Tensor k, Tensor qn_w, Tensor kn_w, Tensor pe_cs, int heads, int kvheads, int pad_align, float eps, float q_scale) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::comfy_krea2_gqa_qk_rope_fp8", "comfy_krea2_gqa_qk_rope_fp8", meta_krea2_gqa_qk_rope, fill_krea2_gqa_qk_rope);
+
+    lib.def("comfy_krea2_gqa_v_quant_fp8(Tensor v, Tensor v_scales, int kvheads, int chunks) -> Tensor");
+    habana::custom_op::registerUserCustomOp("custom_op::comfy_krea2_gqa_v_quant_fp8", "comfy_krea2_gqa_v_quant_fp8", meta_krea2_gqa_v_quant, fill_krea2_gqa_v_quant);
+
+    lib.def("comfy_krea2_hnd_gate_quant_fp8(Tensor attn, Tensor gate, Tensor head_scales, Tensor sum_in, int heads, int kvheads, int has_sum) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::comfy_krea2_hnd_gate_quant_fp8", "comfy_krea2_hnd_gate_quant_fp8", meta_krea2_hnd_gate_quant, fill_krea2_hnd_gate_quant);
 }
 
 TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
@@ -677,4 +785,8 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
     lib.impl("comfy_qwen_res_adaln_quant", exec_qwen_res_adaln_q);
     lib.impl("comfy_qwen3vl_qk_norm_rope", exec_qwen3vl_qk_norm_rope);
     lib.impl("comfy_qwen3vl_sample_step", exec_qwen3vl_sample_step);
+    lib.impl("comfy_krea2_res_adaln_quant", exec_krea2_res_adaln_q);
+    lib.impl("comfy_krea2_gqa_qk_rope_fp8", exec_krea2_gqa_qk_rope);
+    lib.impl("comfy_krea2_gqa_v_quant_fp8", exec_krea2_gqa_v_quant);
+    lib.impl("comfy_krea2_hnd_gate_quant_fp8", exec_krea2_hnd_gate_quant);
 }

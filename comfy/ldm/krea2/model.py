@@ -324,8 +324,8 @@ class SingleStreamDiT(nn.Module):
         h_ = (height + self.patch - 1) // self.patch
         w_ = (width + self.patch - 1) // self.patch
         txtlen = txt.shape[1]
-        cos, sin = krea2_hpu.get_krea2_rope_cs(self.pe_embedder, txtlen, h_, w_, txt.device)
-        rope = {"cos": cos, "sin": sin, "shape": (h_, w_), "txtlen": txtlen}
+        cos, sin, pe_cs = krea2_hpu.get_krea2_rope_tables(self.pe_embedder, txtlen, h_, w_, txt.device)
+        rope = {"cos": cos, "sin": sin, "pe_cs": pe_cs, "shape": (h_, w_), "txtlen": txtlen}
         return txt, rope
 
     def _forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={},
@@ -428,12 +428,13 @@ class SingleStreamDiT(nn.Module):
         if timestep_zero_index is not None:
             timestep_zero_index += txtlen
 
-        cos = sin = freqs = None
+        cos = sin = pe_cs = freqs = None
         if use_prepared:
             cos = prepared_rope["cos"]
             sin = prepared_rope["sin"]
+            pe_cs = prepared_rope.get("pe_cs")
         elif static_inputs and device.type == "hpu" and combined.dtype == torch.bfloat16:
-            cos, sin = krea2_hpu.get_krea2_rope_cs(self.pe_embedder, txtlen, h_, w_, device)
+            cos, sin, pe_cs = krea2_hpu.get_krea2_rope_tables(self.pe_embedder, txtlen, h_, w_, device)
         else:
             # Position ids: text at 0, image at (0, h_idx, w_idx).
             pos = torch.cat((txtpos, imgpos), dim=1)
@@ -460,18 +461,31 @@ class SingleStreamDiT(nn.Module):
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x.device, transformer_options)
         enable_graph = self.diffusion_graphs and not patches and "optimized_attention_override" not in transformer_options
         pending_events = []
+        deferred_res = None
         for i, block in enumerate(self.blocks):
             transformer_options["block_index"] = i
             def core():
-                nonlocal combined
+                nonlocal combined, deferred_res
                 mode = None
                 if timestep_zero_index is None and attention_mask is None and cos is not None:
                     mode = krea2_hpu.can_run_compiled_block(block, combined, transformer_options)
+                if mode is not None and krea2_hpu.can_use_tpc_kernels(block, combined, mode, pe_cs):
+                    _, deferred_res = krea2_hpu.run_compiled_block_tpc(
+                        block, combined, tvec, pe_cs, pending_events, deferred_res=deferred_res, allow_defer=True
+                    )
+                    return
+                if deferred_res is not None:
+                    flush_out = krea2_hpu.flush_deferred_residual(deferred_res)
+                    deferred_res = None
+                    if comfy.model_management.in_training or not comfy.model_prefetch.malloc_graph_recording():
+                        combined = flush_out
+                    else:
+                        combined.copy_(flush_out)
                 if mode is not None:
                     output = krea2_hpu.run_compiled_block(block, combined, tvec, cos, sin, mode, pending_events)
                 else:
                     output = block(combined, tvec, _ensure_freqs(), attention_mask, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
-                if comfy.model_management.in_training:
+                if comfy.model_management.in_training or not comfy.model_prefetch.malloc_graph_recording():
                     combined = output
                 else:
                     combined.copy_(output)
@@ -480,6 +494,14 @@ class SingleStreamDiT(nn.Module):
                 prefetch_queue, x.device, block, combined.dtype, core=core, enable_graph=enable_graph,
                 malloc_scope="block",
             )
+
+        if deferred_res is not None:
+            flush_out = krea2_hpu.flush_deferred_residual(deferred_res)
+            deferred_res = None
+            if comfy.model_management.in_training or not comfy.model_prefetch.malloc_graph_recording():
+                combined = flush_out
+            else:
+                combined.copy_(flush_out)
 
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
         del txtpos, imgpos

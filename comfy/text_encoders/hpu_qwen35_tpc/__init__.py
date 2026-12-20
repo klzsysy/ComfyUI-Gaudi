@@ -282,6 +282,37 @@ if available:
             pos_in.new_empty((1,), dtype=torch.int32),
         )
 
+    @torch.library.register_fake("custom_op::comfy_krea2_res_adaln_quant")
+    def _fake_krea2_res_adaln_quant(x, res, gate, eff_scale, shift, has_res, eps):
+        ox = torch.empty_like(x) if has_res else x.new_empty((1, 1))
+        return (
+            ox,
+            x.new_empty(x.shape, dtype=torch.float8_e4m3fn),
+            x.new_empty((x.shape[0],), dtype=torch.float32),
+        )
+
+    @torch.library.register_fake("custom_op::comfy_krea2_gqa_qk_rope_fp8")
+    def _fake_krea2_gqa_qk_rope_fp8(q, k, qn_w, kn_w, pe_cs, heads, kvheads, pad_align, eps, q_scale):
+        seqlen = q.shape[0]
+        k_pad = ((seqlen + pad_align - 1) // pad_align) * pad_align
+        return (
+            q.new_empty((heads, seqlen, 128), dtype=torch.bfloat16),
+            q.new_empty((kvheads, k_pad, 128), dtype=torch.bfloat16),
+        )
+
+    @torch.library.register_fake("custom_op::comfy_krea2_gqa_v_quant_fp8")
+    def _fake_krea2_gqa_v_quant_fp8(v, v_scales, kvheads, chunks):
+        k_pad = ((v.shape[0] + 255) // 256) * 256
+        return v.new_empty((kvheads, k_pad // 2, 256), dtype=torch.float8_e4m3fn)
+
+    @torch.library.register_fake("custom_op::comfy_krea2_hnd_gate_quant_fp8")
+    def _fake_krea2_hnd_gate_quant_fp8(attn, gate, head_scales, sum_in, heads, kvheads, has_sum):
+        rows = attn.shape[1]
+        return (
+            attn.new_empty((rows, heads * 128), dtype=torch.float8_e4m3fn),
+            attn.new_empty((rows,), dtype=torch.float32),
+        )
+
 
 def topk(logits, pen_mask, anc_toks, k, has_pen, pres_pen, rep_pen):
     bmax = torch.ops.custom_op.comfy_qwen35_topk_s1(logits, pen_mask, anc_toks, has_pen, pres_pen, rep_pen)
@@ -407,4 +438,24 @@ def qwen3vl_qk_norm_rope(q_in, k_in, qn_w, kn_w, rot_tab, pos_i32, num_heads, nu
 def qwen3vl_sample_step(top_vals, top_idx, rand_u, pos_in, do_sample, temperature, top_p, min_p):
     return torch.ops.custom_op.comfy_qwen3vl_sample_step(
         top_vals, top_idx, rand_u, pos_in, do_sample, temperature, top_p, min_p,
+    )
+
+
+def krea2_res_adaln_quant(x, res, gate, eff_scale, shift, has_res, eps):
+    return torch.ops.custom_op.comfy_krea2_res_adaln_quant(x, res, gate, eff_scale, shift, has_res, eps)
+
+
+def krea2_gqa_qk_rope_fp8(q, k, qn_w, kn_w, pe_cs, heads, kvheads, pad_align, eps, q_scale):
+    return torch.ops.custom_op.comfy_krea2_gqa_qk_rope_fp8(
+        q, k, qn_w, kn_w, pe_cs, heads, kvheads, pad_align, eps, q_scale,
+    )
+
+
+def krea2_gqa_v_quant_fp8(v, v_scales, kvheads, chunks):
+    return torch.ops.custom_op.comfy_krea2_gqa_v_quant_fp8(v, v_scales, kvheads, chunks)
+
+
+def krea2_hnd_gate_quant_fp8(attn, gate, head_scales, sum_in, heads, kvheads, has_sum):
+    return torch.ops.custom_op.comfy_krea2_hnd_gate_quant_fp8(
+        attn, gate, head_scales, sum_in, heads, kvheads, has_sum,
     )

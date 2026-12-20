@@ -34,6 +34,10 @@ extern "C" const unsigned char vae_rmsnorm_silu_bf16_start[], vae_rmsnorm_silu_b
 extern "C" const unsigned char vae_dupup2d_add_bf16_start[], vae_dupup2d_add_bf16_end[];
 extern "C" const unsigned char qwen3vl_qk_norm_rope_start[], qwen3vl_qk_norm_rope_end[];
 extern "C" const unsigned char qwen3vl_sample_step_start[], qwen3vl_sample_step_end[];
+extern "C" const unsigned char krea2_res_adaln_q_start[], krea2_res_adaln_q_end[];
+extern "C" const unsigned char krea2_gqa_qk_rope_fp8_start[], krea2_gqa_qk_rope_fp8_end[];
+extern "C" const unsigned char krea2_gqa_v_quant_fp8_start[], krea2_gqa_v_quant_fp8_end[];
+extern "C" const unsigned char krea2_hnd_gate_quant_fp8_start[], krea2_hnd_gate_quant_fp8_end[];
 
 static const char* const kGuids[] = {
     "comfy_topk_s1_bmax",
@@ -65,6 +69,10 @@ static const char* const kGuids[] = {
     "comfy_vae_dupup2d_add_bf16",
     "comfy_qwen3vl_qk_norm_rope_bf16",
     "comfy_qwen3vl_sample_step_i32",
+    "comfy_krea2_res_adaln_quant_fp8",
+    "comfy_krea2_gqa_qk_rope_fp8",
+    "comfy_krea2_gqa_v_quant_fp8",
+    "comfy_krea2_hnd_gate_quant_fp8",
 };
 static constexpr uint32_t kNumGuids = sizeof(kGuids) / sizeof(kGuids[0]);
 
@@ -464,6 +472,69 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
             oi.dims = 1; oi.dataType = DATA_I32;
             oi.maxSizes[0] = oi.minSizes[0] = 1;
         }
+        return GLUE_SUCCESS;
+    }
+    if (!std::strcmp(name, "comfy_krea2_res_adaln_quant_fp8")) {
+        const auto& xg = p->inputTensors[0]->geometry;
+        const auto* prm = static_cast<const Krea2ResAdalnParams*>(p->nodeParams.nodeParams);
+        auto& o0 = out->outputTensors[0]->geometry;
+        o0 = xg;
+        if (!prm || !prm->has_res) {
+            o0.maxSizes[0] = o0.minSizes[0] = 1;
+            o0.maxSizes[1] = o0.minSizes[1] = 1;
+        }
+        auto& o1 = out->outputTensors[1]->geometry;
+        o1 = xg; o1.dataType = DATA_F8_143;
+        auto& o2 = out->outputTensors[2]->geometry;
+        std::memset(&o2, 0, sizeof(TensorGeometry));
+        o2.dims = 1; o2.dataType = DATA_F32;
+        o2.maxSizes[0] = o2.minSizes[0] = xg.maxSizes[1];
+        return GLUE_SUCCESS;
+    }
+    if (!std::strcmp(name, "comfy_krea2_gqa_qk_rope_fp8")) {
+        const auto* prm = static_cast<const Krea2GqaQkRopeParams*>(p->nodeParams.nodeParams);
+        uint64_t L = p->inputTensors[0]->geometry.maxSizes[1];
+        uint64_t pa = (prm && prm->pad_align > 0) ? static_cast<uint64_t>(prm->pad_align) : 1ULL;
+        uint64_t k_pad = ((L + pa - 1ULL) / pa) * pa;
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 3; o0.dataType = DATA_BF16;
+        o0.maxSizes[0] = o0.minSizes[0] = 128;
+        o0.maxSizes[1] = o0.minSizes[1] = L;
+        o0.maxSizes[2] = o0.minSizes[2] = static_cast<uint64_t>(prm->heads);
+        auto& o1 = out->outputTensors[1]->geometry;
+        std::memset(&o1, 0, sizeof(TensorGeometry));
+        o1.dims = 3; o1.dataType = DATA_BF16;
+        o1.maxSizes[0] = o1.minSizes[0] = 128;
+        o1.maxSizes[1] = o1.minSizes[1] = k_pad;
+        o1.maxSizes[2] = o1.minSizes[2] = static_cast<uint64_t>(prm->kvheads);
+        return GLUE_SUCCESS;
+    }
+    if (!std::strcmp(name, "comfy_krea2_gqa_v_quant_fp8")) {
+        const auto* prm = static_cast<const Krea2GqaVQuantParams*>(p->nodeParams.nodeParams);
+        uint64_t L = p->inputTensors[0]->geometry.maxSizes[1];
+        uint64_t k_pad = ((L + 255ULL) / 256ULL) * 256ULL;
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 3; o0.dataType = DATA_F8_143;
+        o0.maxSizes[0] = o0.minSizes[0] = 256;
+        o0.maxSizes[1] = o0.minSizes[1] = k_pad / 2;
+        o0.maxSizes[2] = o0.minSizes[2] = static_cast<uint64_t>(prm->kvheads);
+        return GLUE_SUCCESS;
+    }
+    if (!std::strcmp(name, "comfy_krea2_hnd_gate_quant_fp8")) {
+        const auto* prm = static_cast<const Krea2HndGateQuantParams*>(p->nodeParams.nodeParams);
+        uint64_t rows = p->inputTensors[0]->geometry.maxSizes[1];
+        uint64_t dim = static_cast<uint64_t>(prm->heads) * 128ULL;
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 2; o0.dataType = DATA_F8_143;
+        o0.maxSizes[0] = o0.minSizes[0] = dim;
+        o0.maxSizes[1] = o0.minSizes[1] = rows;
+        auto& o1 = out->outputTensors[1]->geometry;
+        std::memset(&o1, 0, sizeof(TensorGeometry));
+        o1.dims = 1; o1.dataType = DATA_F32;
+        o1.maxSizes[0] = o1.minSizes[0] = rows;
         return GLUE_SUCCESS;
     }
     return GLUE_NODE_NOT_FOUND;
@@ -1253,6 +1324,222 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
         out->kernel.paramsNr = 5;
         return copy_elf(out, qwen3vl_sample_step_start, qwen3vl_sample_step_end);
+    }
+    if (!std::strcmp(name, "comfy_krea2_res_adaln_quant_fp8")) {
+        if (p->inputTensorNr != 5 || p->outputTensorNr != 3) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const Krea2ResAdalnParams*>(p->nodeParams.nodeParams);
+        const auto& xg = p->inputTensors[0].geometry;
+        uint64_t dim = xg.maxSizes[0];
+        uint64_t rows = xg.maxSizes[1];
+        if (!prm || xg.dims != 2 || xg.dataType != DATA_BF16 || dim == 0 || (dim % 256) != 0 || dim > 6144 || rows == 0)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = rows;
+        out->auxiliaryTensorNr = 0;
+        out->preferredSplitDim = 0;
+        auto& ia0 = out->inputTensorAccessPattern[0];
+        std::memset(&ia0, 0, sizeof(TensorAccessPattern));
+        ia0.allRequired = 0;
+        ia0.fullyAccessedOnce = 1;
+        ia0.mapping[0] = {0, 0.0f, 0.0f, float(dim - 1), true};
+        ia0.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        auto& ia1 = out->inputTensorAccessPattern[1];
+        std::memset(&ia1, 0, sizeof(TensorAccessPattern));
+        if (prm->has_res) {
+            ia1.allRequired = 0;
+            ia1.fullyAccessedOnce = 1;
+            ia1.mapping[0] = {0, 0.0f, 0.0f, float(dim - 1), true};
+            ia1.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        } else {
+            ia1.allRequired = 1;
+        }
+        for (int i = 2; i < 5; ++i) {
+            std::memset(&out->inputTensorAccessPattern[i], 0, sizeof(TensorAccessPattern));
+            out->inputTensorAccessPattern[i].allRequired = 1;
+        }
+        auto& o0 = out->outputTensorAccessPattern[0];
+        std::memset(&o0, 0, sizeof(TensorAccessPattern));
+        o0.noRmwAccess = 1;
+        if (prm->has_res) {
+            o0.allRequired = 0;
+            o0.fullyWritten = 1;
+            o0.mapping[0] = {0, 0.0f, 0.0f, float(dim - 1), true};
+            o0.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        } else {
+            o0.allRequired = 1;
+        }
+        auto& o1 = out->outputTensorAccessPattern[1];
+        std::memset(&o1, 0, sizeof(TensorAccessPattern));
+        o1.allRequired = 0;
+        o1.noRmwAccess = 1;
+        o1.fullyWritten = 1;
+        o1.mapping[0] = {0, 0.0f, 0.0f, float(dim - 1), true};
+        o1.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        auto& o2 = out->outputTensorAccessPattern[2];
+        std::memset(&o2, 0, sizeof(TensorAccessPattern));
+        o2.allRequired = 0;
+        o2.noRmwAccess = 1;
+        o2.fullyWritten = 1;
+        o2.mapping[0] = {0, 1.0f, 0.0f, 0.0f, false};
+        uint32_t sp[] = {uint32_t(dim), uint32_t(rows), uint32_t(prm->has_res), f2u(1.0f / float(dim)), f2u(prm->eps)};
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 5;
+        return copy_elf(out, krea2_res_adaln_q_start, krea2_res_adaln_q_end);
+    }
+    if (!std::strcmp(name, "comfy_krea2_gqa_qk_rope_fp8")) {
+        if (p->inputTensorNr != 5 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const Krea2GqaQkRopeParams*>(p->nodeParams.nodeParams);
+        const auto& qg = p->inputTensors[0].geometry;
+        const auto& kg = p->inputTensors[1].geometry;
+        const auto& peg = p->inputTensors[4].geometry;
+        uint64_t L = qg.maxSizes[1];
+        if (!prm || prm->heads <= 0 || prm->kvheads <= 0 || prm->pad_align <= 0
+            || qg.dims != 2 || kg.dims != 2 || peg.dims != 2
+            || qg.dataType != DATA_BF16 || kg.dataType != DATA_BF16 || peg.dataType != DATA_F32
+            || qg.maxSizes[0] != static_cast<uint64_t>(prm->heads) * 128ULL
+            || kg.maxSizes[0] != static_cast<uint64_t>(prm->kvheads) * 128ULL
+            || kg.maxSizes[1] != L || peg.maxSizes[0] != 128 || peg.maxSizes[1] != L || L == 0)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint64_t pa = static_cast<uint64_t>(prm->pad_align);
+        uint64_t k_pad = ((L + pa - 1ULL) / pa) * pa;
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = L;
+        out->auxiliaryTensorNr = 0;
+        out->preferredSplitDim = 0;
+        auto& ia0 = out->inputTensorAccessPattern[0];
+        std::memset(&ia0, 0, sizeof(TensorAccessPattern));
+        ia0.allRequired = 0;
+        ia0.fullyAccessedOnce = 1;
+        ia0.mapping[0] = {0, 0.0f, 0.0f, float(prm->heads * 128 - 1), true};
+        ia0.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        auto& ia1 = out->inputTensorAccessPattern[1];
+        std::memset(&ia1, 0, sizeof(TensorAccessPattern));
+        ia1.allRequired = 0;
+        ia1.fullyAccessedOnce = 1;
+        ia1.mapping[0] = {0, 0.0f, 0.0f, float(prm->kvheads * 128 - 1), true};
+        ia1.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        for (int i = 2; i < 4; ++i) {
+            std::memset(&out->inputTensorAccessPattern[i], 0, sizeof(TensorAccessPattern));
+            out->inputTensorAccessPattern[i].allRequired = 1;
+        }
+        auto& ia4 = out->inputTensorAccessPattern[4];
+        std::memset(&ia4, 0, sizeof(TensorAccessPattern));
+        ia4.allRequired = 0;
+        ia4.fullyAccessedOnce = 1;
+        ia4.mapping[0] = {0, 0.0f, 0.0f, 127.0f, true};
+        ia4.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        auto& o0 = out->outputTensorAccessPattern[0];
+        std::memset(&o0, 0, sizeof(TensorAccessPattern));
+        o0.allRequired = 0;
+        o0.noRmwAccess = 1;
+        o0.fullyWritten = 1;
+        o0.mapping[0] = {0, 0.0f, 0.0f, 127.0f, true};
+        o0.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        o0.mapping[2] = {0, 0.0f, 0.0f, float(prm->heads - 1), true};
+        auto& o1 = out->outputTensorAccessPattern[1];
+        std::memset(&o1, 0, sizeof(TensorAccessPattern));
+        o1.noRmwAccess = 1;
+        o1.fullyWritten = 1;
+        if (k_pad == L) {
+            o1.allRequired = 0;
+            o1.mapping[0] = {0, 0.0f, 0.0f, 127.0f, true};
+            o1.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+            o1.mapping[2] = {0, 0.0f, 0.0f, float(prm->kvheads - 1), true};
+        } else {
+            o1.allRequired = 1;
+        }
+        uint32_t sp[] = {uint32_t(L), uint32_t(k_pad), uint32_t(prm->heads), uint32_t(prm->kvheads),
+                         f2u(prm->eps), f2u(prm->q_scale)};
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 6;
+        return copy_elf(out, krea2_gqa_qk_rope_fp8_start, krea2_gqa_qk_rope_fp8_end);
+    }
+    if (!std::strcmp(name, "comfy_krea2_gqa_v_quant_fp8")) {
+        if (p->inputTensorNr != 2 || p->outputTensorNr != 1) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const Krea2GqaVQuantParams*>(p->nodeParams.nodeParams);
+        const auto& vg = p->inputTensors[0].geometry;
+        const auto& vsg = p->inputTensors[1].geometry;
+        uint64_t L = vg.maxSizes[1];
+        if (!prm || prm->kvheads <= 0 || prm->chunks <= 0
+            || vg.dims != 2 || vsg.dims != 2 || vg.dataType != DATA_BF16 || vsg.dataType != DATA_F32
+            || vg.maxSizes[0] != static_cast<uint64_t>(prm->kvheads) * 128ULL
+            || vsg.maxSizes[0] != 64 || vsg.maxSizes[1] != static_cast<uint64_t>(prm->kvheads) || L == 0)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint64_t k_pad = ((L + 255ULL) / 256ULL) * 256ULL;
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(prm->kvheads) * static_cast<uint64_t>(prm->chunks);
+        out->auxiliaryTensorNr = 0;
+        out->preferredSplitDim = 0;
+        set_all_required(out, 2, 1);
+        out->outputTensorAccessPattern[0].fullyWritten = 1;
+        uint32_t sp[] = {uint32_t(L), uint32_t(k_pad), uint32_t(prm->kvheads), uint32_t(prm->chunks)};
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 4;
+        return copy_elf(out, krea2_gqa_v_quant_fp8_start, krea2_gqa_v_quant_fp8_end);
+    }
+    if (!std::strcmp(name, "comfy_krea2_hnd_gate_quant_fp8")) {
+        if (p->inputTensorNr != 4 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const Krea2HndGateQuantParams*>(p->nodeParams.nodeParams);
+        const auto& ag = p->inputTensors[0].geometry;
+        const auto& gg = p->inputTensors[1].geometry;
+        const auto& hg = p->inputTensors[2].geometry;
+        const auto& sg = p->inputTensors[3].geometry;
+        uint64_t rows = ag.maxSizes[1];
+        if (!prm || prm->heads <= 0 || prm->heads > 48 || (prm->heads % 4) != 0
+            || prm->kvheads <= 0 || (prm->heads % prm->kvheads) != 0)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint64_t dim = static_cast<uint64_t>(prm->heads) * 128ULL;
+        if (ag.dims != 3 || ag.dataType != DATA_BF16 || ag.maxSizes[0] != 128
+            || ag.maxSizes[2] != static_cast<uint64_t>(prm->heads) || rows == 0
+            || gg.dims != 2 || gg.dataType != DATA_BF16 || gg.maxSizes[0] != dim || gg.maxSizes[1] != rows)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (prm->has_sum) {
+            if (hg.dims != 2 || hg.dataType != DATA_F32 || hg.maxSizes[0] != 64
+                || hg.maxSizes[1] != static_cast<uint64_t>(prm->kvheads))
+                return GLUE_INCOMPATIBLE_INPUT_SIZE;
+            if (sg.dims != 2 || sg.dataType != DATA_F32 || sg.maxSizes[0] < rows
+                || sg.maxSizes[1] != static_cast<uint64_t>(prm->heads))
+                return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        }
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = rows;
+        out->auxiliaryTensorNr = 0;
+        out->preferredSplitDim = 0;
+        auto& ia0 = out->inputTensorAccessPattern[0];
+        std::memset(&ia0, 0, sizeof(TensorAccessPattern));
+        ia0.allRequired = 0;
+        ia0.fullyAccessedOnce = 1;
+        ia0.mapping[0] = {0, 0.0f, 0.0f, 127.0f, true};
+        ia0.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        ia0.mapping[2] = {0, 0.0f, 0.0f, float(prm->heads - 1), true};
+        auto& ia1 = out->inputTensorAccessPattern[1];
+        std::memset(&ia1, 0, sizeof(TensorAccessPattern));
+        ia1.allRequired = 0;
+        ia1.fullyAccessedOnce = 1;
+        ia1.mapping[0] = {0, 0.0f, 0.0f, float(dim - 1), true};
+        ia1.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        // Keep head_scales & sum_in allRequired=1 to preserve Synapse SRAM bundling with attn.wo.
+        std::memset(&out->inputTensorAccessPattern[2], 0, sizeof(TensorAccessPattern));
+        out->inputTensorAccessPattern[2].allRequired = 1;
+        std::memset(&out->inputTensorAccessPattern[3], 0, sizeof(TensorAccessPattern));
+        out->inputTensorAccessPattern[3].allRequired = 1;
+        auto& o0 = out->outputTensorAccessPattern[0];
+        std::memset(&o0, 0, sizeof(TensorAccessPattern));
+        o0.allRequired = 0;
+        o0.noRmwAccess = 1;
+        o0.fullyWritten = 1;
+        o0.mapping[0] = {0, 0.0f, 0.0f, float(dim - 1), true};
+        o0.mapping[1] = {0, 1.0f, 0.0f, 0.0f, false};
+        auto& o1 = out->outputTensorAccessPattern[1];
+        std::memset(&o1, 0, sizeof(TensorAccessPattern));
+        o1.allRequired = 0;
+        o1.noRmwAccess = 1;
+        o1.fullyWritten = 1;
+        o1.mapping[0] = {0, 1.0f, 0.0f, 0.0f, false};
+        uint32_t sp[] = {uint32_t(rows), uint32_t(prm->heads), uint32_t(prm->kvheads), uint32_t(prm->has_sum)};
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 4;
+        return copy_elf(out, krea2_hnd_gate_quant_fp8_start, krea2_hnd_gate_quant_fp8_end);
     }
     return GLUE_NODE_NOT_FOUND;
 }

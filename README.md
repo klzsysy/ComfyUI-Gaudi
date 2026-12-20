@@ -44,7 +44,7 @@ While other standard ComfyUI models that rely on generic PyTorch/BF16 operators 
 | :--- | :--- | :--- |
 | **Qwen-Image-2.1 Turbo** | DiT: BF16 & native FP8 (`float8_e4m3fn`)<br>CLIP: Qwen3-VL 8B (BF16 / INT8 ConvRot / native FP8)<br>VAE: Qwen Image 2.1 VAE (BF16)<br>Prompt Enhancer: Qwen3.5 9B (BF16 / FP8 / FP8 + MTP) | Pure-BF16 in-place RMW SRAM expmax attention (`comfy_qwen_expmax_bf16`, 0 B VLM / 256 B workspace) with zero-copy multi-block K Flash-RMW (`K_blk <= 10240`) and 3-stage compiled block fusion across 2MP–5MP+; FP8 RMW SRAM attention & fused projections; HPU-safe VAE residual path; modular HPU MTP compilation and 13 custom Qwen3.5 TPC-C kernels with on-device batched speculative decoding |
 | **MOSS-Image** | **MOSS Image SFT** (BF16 DiT) & **Moody-Moss-Mix** (native FP8 DiT)<br>Text Encoder / `TextGenerate`: Qwen3.5 9B (BF16 / INT8 ConvRot / native FP8, with MTP)<br>VAE: Flux2 VAE | 6 custom Gaudi2 MOSS FP8 TPC-C fused kernels (`comfy_moss_expmax_fp8` 16 KiB VLM double-row RMW SRAM attention, `moss_qkv_prep`, `moss_situ_quant`, `moss_res_adaln_quant`, `moss_hnd_scale_quant`, `moss_hnd_scale_sum_quant`), 0-graph-break FP8 block pipeline, native HPU FP8 Linear, `synEvent`-tracked RMW async lifetime, and compiled GDN/KV decoding |
-| **Krea 2** | `krea2_turbo_int8_convrot` DiT<br>CLIP: Qwen3-VL 4B FP8 (`qwen3vl_4b_fp8_scaled`)<br>VAE: Qwen Image VAE | CPU-semantic 256-entry E4M3FN weight decoding table to avoid Gaudi2 E4M3 range overflow |
+| **Krea 2** | `krea2_turbo_fp8_scaled` (`redcraftKrea2RedMix3.0-fp8-scaled-ComfyUI`) & `krea2_turbo_int8_convrot` DiT<br>CLIP: Qwen3-VL 4B FP8 (`qwen3vl_4b_fp8_scaled`)<br>VAE: Qwen Image VAE | C/OpenMP E4M3FN rescaling + cached LUT decoding; native HPU FP8 Linear with safe `float_mm` promotion; cached Pairwise RoPE & `preprocess_text`; 0-graph-break compiled DiT blocks; native 4:1 GQA multi-block K RMW FP8 SRAM attention (`comfy_qwen_expmax_fp8`) with automatic outlier-block SDPA routing; 4 custom Krea2 TPC-C kernels (`krea2_res_adaln_quant`, `krea2_gqa_qk_rope_fp8`, `krea2_gqa_v_quant_fp8`, `krea2_hnd_gate_quant_fp8`) with cross-block residual chaining |
 | **Qwen3.5 9B & Qwen3-VL Text Generation** | BF16, INT8 ConvRot, and native FP8 E4M3 (with optional MTP speculative decoding) | Compiled GDN prefill/decode, dynamic KV capacity reuse, HPU-safe sampling & boolean penalty masks, and 13 custom TPC-C kernels for FP8 MTP decoding |
 
 Optional portable conversion tools for creating Gaudi2-safe native FP8 checkpoints are included under `scripts/gaudi/`:
@@ -71,7 +71,7 @@ cd ComfyUI-Gaudi
 
 # Automatically discovers /opt/gaudi-install/venv-*, creates .venv linked via gaudi-base.pth,
 # installs ComfyUI Python dependencies (including ComfyUI-Manager) without shadowing vendor Habana PyTorch,
-# and compiles the 20-kernel Gaudi2 TPC-C library into build/hpu/.
+# and compiles the 33-kernel Gaudi2 TPC-C library into build/hpu/.
 ./init-hpu.sh
 ```
 

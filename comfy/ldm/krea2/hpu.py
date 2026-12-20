@@ -25,6 +25,7 @@ if hasattr(torch, "hpu"):
 
 _RMW_MIN_SEQLEN = 1280
 _RMW_MAX_QKNORM_PROD = 12.0
+_V_QUANT_CHUNKS = 8
 
 _FORBIDDEN_OPTIONS = (
     "patches",
@@ -58,6 +59,10 @@ def krea2_disable_rmw_attn() -> bool:
     return os.environ.get("COMFY_HPU_KREA2_DISABLE_RMW_ATTN", "0") == "1"
 
 
+def krea2_disable_tpc_kernels() -> bool:
+    return os.environ.get("COMFY_HPU_KREA2_DISABLE_TPC_KERNELS", "0") == "1"
+
+
 @lru_cache(maxsize=4)
 def _fp8_divisor(device_index: int) -> torch.Tensor:
     return torch.tensor(240.0, dtype=torch.float32, device=torch.device("hpu", device_index))
@@ -73,6 +78,16 @@ def _zero_pad_kv(device_index: int, kvheads: int) -> torch.Tensor:
     return torch.zeros((kvheads, 256, 128), dtype=torch.bfloat16, device=torch.device("hpu", device_index))
 
 
+@lru_cache(maxsize=8)
+def _dummy_v_scales(device_index: int, kvheads: int) -> torch.Tensor:
+    return torch.ones((kvheads, 64), dtype=torch.float32, device=torch.device("hpu", device_index))
+
+
+@lru_cache(maxsize=8)
+def _dummy_sum_in(device_index: int, heads: int) -> torch.Tensor:
+    return torch.ones((heads, 32), dtype=torch.float32, device=torch.device("hpu", device_index))
+
+
 def pack_krea2_rope_cs(freqs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack EmbedND [B, 1, L, 64, 2, 2] freqs into Pairwise RoPE (cos, sin) [1, L, 1, 128] FP32."""
     pe = freqs[:1, 0]
@@ -81,8 +96,14 @@ def pack_krea2_rope_cs(freqs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     return cos, sin
 
 
+def pack_krea2_rope_pe_cs(freqs: torch.Tensor) -> torch.Tensor:
+    """Pack EmbedND [B, 1, L, 64, 2, 2] freqs into [L, 128] FP32 ([cos64, sin64]) for krea2_gqa_qk_rope_fp8."""
+    pe = freqs[0, 0]
+    return torch.cat((pe[..., 0, 0], pe[..., 1, 0]), dim=-1).float().contiguous()
+
+
 @lru_cache(maxsize=32)
-def _cached_krea2_rope_cs(
+def _cached_krea2_rope_tables(
     txtlen: int,
     h_: int,
     w_: int,
@@ -91,7 +112,7 @@ def _cached_krea2_rope_cs(
     axes_dim: tuple[int, ...],
     device_type: str,
     device_index: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     from comfy.ldm.flux.layers import EmbedND
 
     device = torch.device(device_type, device_index) if device_type == "hpu" else torch.device(device_type)
@@ -101,12 +122,16 @@ def _cached_krea2_rope_cs(
     pos[0, txtlen:, 2] = torch.arange(w_, device=device, dtype=torch.float32).repeat(h_)
     embedder = EmbedND(dim=dim, theta=theta, axes_dim=list(axes_dim))
     freqs = embedder(pos)
-    return pack_krea2_rope_cs(freqs)
+    cos, sin = pack_krea2_rope_cs(freqs)
+    pe_cs = pack_krea2_rope_pe_cs(freqs)
+    return cos, sin, pe_cs
 
 
-def get_krea2_rope_cs(pe_embedder, txtlen: int, h_: int, w_: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def get_krea2_rope_tables(
+    pe_embedder, txtlen: int, h_: int, w_: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     dev_idx = device.index if device.index is not None else 0
-    return _cached_krea2_rope_cs(
+    return _cached_krea2_rope_tables(
         int(txtlen),
         int(h_),
         int(w_),
@@ -118,8 +143,13 @@ def get_krea2_rope_cs(pe_embedder, txtlen: int, h_: int, w_: int, device: torch.
     )
 
 
+def get_krea2_rope_cs(pe_embedder, txtlen: int, h_: int, w_: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    cos, sin, _ = get_krea2_rope_tables(pe_embedder, txtlen, h_, w_, device)
+    return cos, sin
+
+
 def clear_rope_cache() -> None:
-    _cached_krea2_rope_cs.cache_clear()
+    _cached_krea2_rope_tables.cache_clear()
 
 
 def _has_no_patches_or_hooks(linear) -> bool:
@@ -506,6 +536,216 @@ def _krea2_post_rmw_2blk_strict(
     )
 
 
+def _krea2_pre_tpc_rmw_core(
+    x_in, res_in, gate_in, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+    wq, sq, wk, sk, wv, sv, wg, sg,
+    qnorm_scale, knorm_scale, qk_eps,
+    pe_cs, heads, kvheads, has_res: int, q_scale: float,
+):
+    prescale, preshift, pregate, postscale, postshift, postgate = (
+        tvec.reshape(-1) + mod_lin.to(tvec.dtype)
+    ).chunk(6, dim=-1)
+    eff_pre = ((1.0 + prescale.float()) * (1.0 + prenorm_scale.float())).to(torch.bfloat16).contiguous()
+    preshift_b = preshift.to(torch.bfloat16).contiguous()
+    x_out, qx, sx = _hpu_tpc.krea2_res_adaln_quant(x_in, res_in, gate_in, eff_pre, preshift_b, has_res, prenorm_eps)
+    x_cur = x_out if has_res else x_in
+    sx2 = sx.unsqueeze(-1)
+    seqlen = x_cur.shape[0]
+    qr = _fp8_proj(qx, sx2, wq, sq, torch.bfloat16)
+    kr = _fp8_proj(qx, sx2, wk, sk, torch.bfloat16)
+    vr = _fp8_proj(qx, sx2, wv, sv, torch.bfloat16)
+    gate = _fp8_proj(qx, sx2, wg, sg, torch.bfloat16)
+    qh, kh = _hpu_tpc.krea2_gqa_qk_rope_fp8(
+        qr, kr, qnorm_scale, knorm_scale, pe_cs,
+        heads, kvheads, 256, qk_eps, q_scale,
+    )
+    v_scales = (
+        vr.view(seqlen, kvheads, 128).abs().amax(dim=(0, 2)).float().clamp_min(1e-12) / divisor
+    ).unsqueeze(-1).expand(kvheads, 64).contiguous()
+    vh_q256 = _hpu_tpc.krea2_gqa_v_quant_fp8(vr, v_scales, kvheads, _V_QUANT_CHUNKS)
+    return (
+        x_cur, qh, kh, vh_q256, v_scales, gate,
+        pregate.to(torch.bfloat16).contiguous(),
+        postscale,
+        postshift.to(torch.bfloat16).contiguous(),
+        postgate.to(torch.bfloat16).contiguous(),
+    )
+
+
+def _krea2_pre_tpc_rmw_init(
+    x_in, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+    wq, sq, wk, sk, wv, sv, wg, sg,
+    qnorm_scale, knorm_scale, qk_eps,
+    pe_cs, heads, kvheads,
+):
+    return _krea2_pre_tpc_rmw_core(
+        x_in, x_in, prenorm_scale, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+        wq, sq, wk, sk, wv, sv, wg, sg,
+        qnorm_scale, knorm_scale, qk_eps,
+        pe_cs, heads, kvheads, 0, hpu_attention.QWEN_FP8_EXPMAX_Q_SCALE,
+    )
+
+
+def _krea2_pre_tpc_rmw_chain(
+    prev_mid, prev_mlp, prev_gate, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+    wq, sq, wk, sk, wv, sv, wg, sg,
+    qnorm_scale, knorm_scale, qk_eps,
+    pe_cs, heads, kvheads,
+):
+    return _krea2_pre_tpc_rmw_core(
+        prev_mid, prev_mlp, prev_gate, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+        wq, sq, wk, sk, wv, sv, wg, sg,
+        qnorm_scale, knorm_scale, qk_eps,
+        pe_cs, heads, kvheads, 1, hpu_attention.QWEN_FP8_EXPMAX_Q_SCALE,
+    )
+
+
+def _krea2_pre_tpc_sdpa_core(
+    x_in, res_in, gate_in, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+    wq, sq, wk, sk, wv, sv, wg, sg,
+    qnorm_scale, knorm_scale, qk_eps,
+    pe_cs, heads, kvheads, has_res: int,
+):
+    prescale, preshift, pregate, postscale, postshift, postgate = (
+        tvec.reshape(-1) + mod_lin.to(tvec.dtype)
+    ).chunk(6, dim=-1)
+    eff_pre = ((1.0 + prescale.float()) * (1.0 + prenorm_scale.float())).to(torch.bfloat16).contiguous()
+    preshift_b = preshift.to(torch.bfloat16).contiguous()
+    x_out, qx, sx = _hpu_tpc.krea2_res_adaln_quant(x_in, res_in, gate_in, eff_pre, preshift_b, has_res, prenorm_eps)
+    x_cur = x_out if has_res else x_in
+    sx2 = sx.unsqueeze(-1)
+    seqlen = x_cur.shape[0]
+    qr = _fp8_proj(qx, sx2, wq, sq, torch.bfloat16)
+    kr = _fp8_proj(qx, sx2, wk, sk, torch.bfloat16)
+    vr = _fp8_proj(qx, sx2, wv, sv, torch.bfloat16)
+    gate = _fp8_proj(qx, sx2, wg, sg, torch.bfloat16)
+    qh, kh = _hpu_tpc.krea2_gqa_qk_rope_fp8(
+        qr, kr, qnorm_scale, knorm_scale, pe_cs,
+        heads, kvheads, 1, qk_eps, 1.0,
+    )
+    vh = vr.view(seqlen, kvheads, 128).transpose(0, 1).contiguous()
+    return (
+        x_cur, qh.unsqueeze(0), kh.unsqueeze(0), vh.unsqueeze(0), gate,
+        pregate.to(torch.bfloat16).contiguous(),
+        postscale,
+        postshift.to(torch.bfloat16).contiguous(),
+        postgate.to(torch.bfloat16).contiguous(),
+    )
+
+
+def _krea2_pre_tpc_sdpa_init(
+    x_in, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+    wq, sq, wk, sk, wv, sv, wg, sg,
+    qnorm_scale, knorm_scale, qk_eps,
+    pe_cs, heads, kvheads,
+):
+    return _krea2_pre_tpc_sdpa_core(
+        x_in, x_in, prenorm_scale, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+        wq, sq, wk, sk, wv, sv, wg, sg,
+        qnorm_scale, knorm_scale, qk_eps,
+        pe_cs, heads, kvheads, 0,
+    )
+
+
+def _krea2_pre_tpc_sdpa_chain(
+    prev_mid, prev_mlp, prev_gate, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+    wq, sq, wk, sk, wv, sv, wg, sg,
+    qnorm_scale, knorm_scale, qk_eps,
+    pe_cs, heads, kvheads,
+):
+    return _krea2_pre_tpc_sdpa_core(
+        prev_mid, prev_mlp, prev_gate, tvec, mod_lin, prenorm_scale, prenorm_eps, divisor,
+        wq, sq, wk, sk, wv, sv, wg, sg,
+        qnorm_scale, knorm_scale, qk_eps,
+        pe_cs, heads, kvheads, 1,
+    )
+
+
+def _krea2_post_tpc_rmw_1blk(
+    x_cur, o0, s0, v_scales, gate, pregate, postscale, postshift, postgate,
+    postnorm_scale, postnorm_eps, divisor,
+    wo, so, w_mlp_gate, s_mlp_gate, w_mlp_up, s_mlp_up, w_mlp_down, s_mlp_down,
+    heads, kvheads,
+):
+    oq, os_ = _hpu_tpc.krea2_hnd_gate_quant_fp8(o0, gate, v_scales, s0, heads, kvheads, 1)
+    wo_out = _fp8_proj(oq, os_.unsqueeze(-1), wo, so, torch.bfloat16)
+    eff_post = ((1.0 + postscale.float()) * (1.0 + postnorm_scale.float())).to(torch.bfloat16).contiguous()
+    mid, q2, s2 = _hpu_tpc.krea2_res_adaln_quant(x_cur, wo_out, pregate, eff_post, postshift, 1, postnorm_eps)
+    s2u = s2.unsqueeze(-1)
+    g_mlp = _fp8_proj(q2, s2u, w_mlp_gate, s_mlp_gate, torch.bfloat16)
+    u_mlp = _fp8_proj(q2, s2u, w_mlp_up, s_mlp_up, torch.bfloat16)
+    # Keep native PyTorch SwiGLU + cast_to_fp8_v2 so Synapse SRAM-bundles it with MLP GEMMs.
+    act = F.silu(g_mlp) * u_mlp
+    qa, sa = _quantize_rows(act, divisor)
+    mlp_out = _fp8_proj(qa, sa, w_mlp_down, s_mlp_down, torch.bfloat16)
+    return mid, mlp_out, postgate
+
+
+def _krea2_post_tpc_rmw_2blk(
+    x_cur, o0, s0, m0, o1, s1, m1, v_scales, gate, pregate, postscale, postshift, postgate,
+    postnorm_scale, postnorm_eps, divisor,
+    wo, so, w_mlp_gate, s_mlp_gate, w_mlp_up, s_mlp_up, w_mlp_down, s_mlp_down,
+    heads, kvheads,
+):
+    seqlen = o0.shape[1]
+    s0_ = s0[:, :seqlen]
+    m0_ = m0[:, :seqlen]
+    s1_ = s1[:, :seqlen]
+    m1_ = m1[:, :seqlen]
+    mm = torch.maximum(m0_, m1_)
+    w0 = torch.exp(m0_ - mm)
+    w1 = torch.exp(m1_ - mm)
+    s_merged = (w0 * s0_ + w1 * s1_).contiguous()
+    o_merged = (o0.float() * w0.unsqueeze(-1) + o1.float() * w1.unsqueeze(-1)).to(o0.dtype).contiguous()
+    return _krea2_post_tpc_rmw_1blk(
+        x_cur, o_merged, s_merged, v_scales, gate, pregate, postscale, postshift, postgate,
+        postnorm_scale, postnorm_eps, divisor,
+        wo, so, w_mlp_gate, s_mlp_gate, w_mlp_up, s_mlp_up, w_mlp_down, s_mlp_down,
+        heads, kvheads,
+    )
+
+
+def _krea2_post_tpc_sdpa(
+    x_cur, attn_out, dummy_vs, dummy_s, gate, pregate, postscale, postshift, postgate,
+    postnorm_scale, postnorm_eps, divisor,
+    wo, so, w_mlp_gate, s_mlp_gate, w_mlp_up, s_mlp_up, w_mlp_down, s_mlp_down,
+    heads, kvheads,
+):
+    oq, os_ = _hpu_tpc.krea2_hnd_gate_quant_fp8(attn_out, gate, dummy_vs, dummy_s, heads, kvheads, 0)
+    wo_out = _fp8_proj(oq, os_.unsqueeze(-1), wo, so, torch.bfloat16)
+    eff_post = ((1.0 + postscale.float()) * (1.0 + postnorm_scale.float())).to(torch.bfloat16).contiguous()
+    mid, q2, s2 = _hpu_tpc.krea2_res_adaln_quant(x_cur, wo_out, pregate, eff_post, postshift, 1, postnorm_eps)
+    s2u = s2.unsqueeze(-1)
+    g_mlp = _fp8_proj(q2, s2u, w_mlp_gate, s_mlp_gate, torch.bfloat16)
+    u_mlp = _fp8_proj(q2, s2u, w_mlp_up, s_mlp_up, torch.bfloat16)
+    act = F.silu(g_mlp) * u_mlp
+    qa, sa = _quantize_rows(act, divisor)
+    mlp_out = _fp8_proj(qa, sa, w_mlp_down, s_mlp_down, torch.bfloat16)
+    return mid, mlp_out, postgate
+
+
+@lru_cache(maxsize=1)
+def _compiled_tpc_regions():
+    opts = {"force_static_compile": True}
+    return tuple(
+        torch.compile(fn, backend="hpu_backend", dynamic=None, options=opts)
+        for fn in (
+            _krea2_pre_tpc_rmw_init,
+            _krea2_pre_tpc_rmw_chain,
+            _krea2_pre_tpc_sdpa_init,
+            _krea2_pre_tpc_sdpa_chain,
+            _krea2_post_tpc_rmw_1blk,
+            _krea2_post_tpc_rmw_2blk,
+            _krea2_post_tpc_sdpa,
+        )
+    )
+
+
+def flush_deferred_residual(deferred_res: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    mid, mlp_out, postgate = deferred_res
+    return torch.addcmul(mid, mlp_out, postgate).unsqueeze(0)
+
+
 @lru_cache(maxsize=1)
 def _compiled_regions():
     opts = {"force_static_compile": True}
@@ -568,6 +808,29 @@ def can_use_rmw_attention(block, x: torch.Tensor) -> bool:
     return hpu_attention.rmw_gqa_fp8_expmax_supported(seqlen, seqlen, attn.heads, attn.kvheads)
 
 
+def can_use_tpc_kernels(block, x: torch.Tensor, mode: str, pe_cs: torch.Tensor | None) -> bool:
+    if krea2_disable_tpc_kernels() or _hpu_tpc is None or not _hpu_tpc.available:
+        return False
+    if mode != "fp8" or pe_cs is None or x.ndim != 3 or x.shape[0] != 1:
+        return False
+    if pe_cs.device != x.device or pe_cs.dtype != torch.float32 or pe_cs.ndim != 2 or pe_cs.shape[1] != 128:
+        return False
+    dim = int(x.shape[2])
+    if dim == 0 or dim > 6144 or (dim % 256) != 0:
+        return False
+    attn = block.attn
+    if (
+        attn.headdim != 128
+        or attn.heads <= 0
+        or attn.heads > 48
+        or (attn.heads % 4) != 0
+        or (attn.heads % attn.kvheads) != 0
+        or attn.qknorm.qnorm.eps != attn.qknorm.knorm.eps
+    ):
+        return False
+    return True
+
+
 def can_run_compiled_block(block, x: torch.Tensor, transformer_options: dict) -> str | None:
     if (
         krea2_opt_disabled()
@@ -616,6 +879,116 @@ def _enter_quant_weight(stack: contextlib.ExitStack, linear, x: torch.Tensor) ->
         )
     )
     return weight._qdata, weight._params.scale
+
+
+def run_compiled_block_tpc(
+    block,
+    x: torch.Tensor,
+    tvec: torch.Tensor,
+    pe_cs: torch.Tensor,
+    pending: list,
+    deferred_res: tuple | None = None,
+    allow_defer: bool = True,
+) -> tuple[torch.Tensor | None, tuple | None]:
+    if len(pending) == 2:
+        completed = pending.pop(0)
+        completed.synchronize()
+    else:
+        completed = torch.hpu.Event()
+
+    attn = block.attn
+    mlp = block.mlp
+    dev_idx = x.device.index if x.device.index is not None else 0
+    divisor = _fp8_divisor(dev_idx)
+    seqlen = int(x.shape[1])
+    use_rmw = can_use_rmw_attention(block, x)
+
+    (
+        pre_rmw_i, pre_rmw_c,
+        pre_sdpa_i, pre_sdpa_c,
+        post_rmw_1, post_rmw_2, post_sdpa,
+    ) = _compiled_tpc_regions()
+
+    with contextlib.ExitStack() as stack:
+        pre_w = []
+        for lin in (attn.wq, attn.wk, attn.wv, attn.gate):
+            pre_w.extend(_enter_quant_weight(stack, lin, x))
+        mod_lin = comfy.model_management.cast_to(block.mod.lin, dtype=tvec.dtype, device=x.device)
+        prenorm_s = comfy.model_management.cast_to(block.prenorm.scale, dtype=torch.bfloat16, device=x.device).contiguous()
+        qnorm_s = comfy.model_management.cast_to(attn.qknorm.qnorm.scale, dtype=torch.bfloat16, device=x.device).contiguous()
+        knorm_s = comfy.model_management.cast_to(attn.qknorm.knorm.scale, dtype=torch.bfloat16, device=x.device).contiguous()
+        torch._dynamo.mark_dynamic(pe_cs, 0)
+        if deferred_res is not None:
+            p_mid, p_mlp, p_gate = deferred_res
+            torch._dynamo.mark_dynamic(p_mid, 0)
+            torch._dynamo.mark_dynamic(p_mlp, 0)
+            pre_args = (
+                p_mid, p_mlp, p_gate, tvec, mod_lin, prenorm_s, float(block.prenorm.eps), divisor,
+                *pre_w, qnorm_s, knorm_s, float(attn.qknorm.qnorm.eps),
+                pe_cs, attn.heads, attn.kvheads,
+            )
+            pre_fn = pre_rmw_c if use_rmw else pre_sdpa_c
+        else:
+            x2d = x[0].contiguous()
+            torch._dynamo.mark_dynamic(x2d, 0)
+            pre_args = (
+                x2d, tvec, mod_lin, prenorm_s, float(block.prenorm.eps), divisor,
+                *pre_w, qnorm_s, knorm_s, float(attn.qknorm.qnorm.eps),
+                pe_cs, attn.heads, attn.kvheads,
+            )
+            pre_fn = pre_rmw_i if use_rmw else pre_sdpa_i
+
+        if use_rmw:
+            x_cur, qh, kh, vh_q256, v_scales, gate, pregate, postscale, postshift, postgate = pre_fn(*pre_args)
+        else:
+            x_cur, q_sdpa, k_sdpa, v_sdpa, gate, pregate, postscale, postshift, postgate = pre_fn(*pre_args)
+
+    if use_rmw:
+        vh_fp8 = vh_q256.view(attn.kvheads, kh.shape[1], 128)
+        attn_res = hpu_attention.rmw_gqa_fp8_expmax_attention_prepared(qh, kh, vh_fp8, seqlen)
+    else:
+        attn_out = _FusedSDPA.apply(q_sdpa, k_sdpa, v_sdpa, None, 0.0, False, None, krea2_sdpa_softmax_mode(), False)[0]
+
+    with contextlib.ExitStack() as stack:
+        post_w = []
+        for lin in (attn.wo, mlp.gate, mlp.up, mlp.down):
+            post_w.extend(_enter_quant_weight(stack, lin, x))
+        postnorm_s = comfy.model_management.cast_to(block.postnorm.scale, dtype=torch.bfloat16, device=x.device).contiguous()
+        torch._dynamo.mark_dynamic(x_cur, 0)
+        torch._dynamo.mark_dynamic(gate, 0)
+        if use_rmw:
+            if len(attn_res) == 2:
+                o0, s0 = attn_res
+                torch._dynamo.mark_dynamic(o0, 1)
+                torch._dynamo.mark_dynamic(s0, 1)
+                new_def = post_rmw_1(
+                    x_cur, o0, s0, v_scales, gate, pregate, postscale, postshift, postgate,
+                    postnorm_s, float(block.postnorm.eps), divisor,
+                    *post_w, attn.heads, attn.kvheads,
+                )
+            else:
+                o0, s0, m0, o1, s1, m1 = attn_res
+                for t_ in (o0, s0, m0, o1, s1, m1):
+                    torch._dynamo.mark_dynamic(t_, 1)
+                new_def = post_rmw_2(
+                    x_cur, o0, s0, m0, o1, s1, m1, v_scales, gate, pregate, postscale, postshift, postgate,
+                    postnorm_s, float(block.postnorm.eps), divisor,
+                    *post_w, attn.heads, attn.kvheads,
+                )
+        else:
+            torch._dynamo.mark_dynamic(attn_out, 1)
+            new_def = post_sdpa(
+                x_cur, attn_out, _dummy_v_scales(dev_idx, attn.kvheads), _dummy_sum_in(dev_idx, attn.heads),
+                gate, pregate, postscale, postshift, postgate,
+                postnorm_s, float(block.postnorm.eps), divisor,
+                *post_w, attn.heads, attn.kvheads,
+            )
+
+    completed.record()
+    pending.append(completed)
+    if allow_defer:
+        return None, new_def
+    return flush_deferred_residual(new_def), None
 
 
 def run_compiled_block(

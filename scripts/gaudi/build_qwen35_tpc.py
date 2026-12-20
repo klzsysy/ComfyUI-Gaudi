@@ -47,6 +47,10 @@ KERNELS = (
     ("vae_dupup2d_add_bf16", "vae_dupup2d_add_bf16.c"),
     ("qwen3vl_qk_norm_rope", "qwen3vl_qk_norm_rope.c"),
     ("qwen3vl_sample_step", "qwen3vl_sample_step.c"),
+    ("krea2_res_adaln_q", "krea2_res_adaln_quant.c"),
+    ("krea2_gqa_qk_rope_fp8", "krea2_gqa_qk_rope_fp8.c"),
+    ("krea2_gqa_v_quant_fp8", "krea2_gqa_v_quant_fp8.c"),
+    ("krea2_hnd_gate_quant_fp8", "krea2_hnd_gate_quant_fp8.c"),
 )
 
 EXTRA_SOURCES = ("params.h", "glue.cpp", "bridge.cpp")

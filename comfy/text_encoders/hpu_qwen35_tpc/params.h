@@ -120,3 +120,27 @@ struct Qwen3VlSampleStepParams {
     float top_p;
     float min_p;
 };
+
+struct Krea2ResAdalnParams {
+    int32_t has_res;
+    float eps;
+};
+
+struct Krea2GqaQkRopeParams {
+    int32_t heads;
+    int32_t kvheads;
+    int32_t pad_align;
+    float eps;
+    float q_scale;
+};
+
+struct Krea2GqaVQuantParams {
+    int32_t kvheads;
+    int32_t chunks;
+};
+
+struct Krea2HndGateQuantParams {
+    int32_t heads;
+    int32_t kvheads;
+    int32_t has_sum;
+};
