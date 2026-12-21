@@ -2450,6 +2450,16 @@ def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_c
             return None
         return (diffusion_model, None, VAE(sd={}), None)  # The VAE object is there to throw an exception if it's actually used'
 
+    if custom_operations is None and load_device is not None and load_device.type == "hpu":
+        from comfy.ldm.krea2 import hpu as krea2_hpu
+        krea2_hpu.prepare_krea2_hpu_fp8_state_dict(
+            sd,
+            model_config,
+            load_device,
+            prefix=diffusion_model_prefix,
+            requested_dtype=model_options.get("dtype", model_options.get("weight_dtype", None)),
+        )
+
     unet_weight_dtype = list(model_config.supported_inference_dtypes)
     if model_config.quant_config is not None:
         weight_dtype = None
@@ -2574,6 +2584,11 @@ def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable
 
     if model_config is not None:
         new_sd = sd
+        if custom_operations is None and load_device is not None and load_device.type == "hpu":
+            from comfy.ldm.krea2 import hpu as krea2_hpu
+            krea2_hpu.prepare_krea2_hpu_fp8_state_dict(
+                new_sd, model_config, load_device, prefix="", requested_dtype=dtype
+            )
     else:
         new_sd = model_detection.convert_diffusers_mmdit(sd, "")
         if new_sd is not None: #diffusers mmdit

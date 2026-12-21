@@ -1,11 +1,16 @@
 """Gaudi2 HPU acceleration helpers for Krea2 SingleStreamDiT."""
 import contextlib
 from functools import lru_cache
+import json
+import logging
+import math
 import os
+import time
 
 import torch
 import torch.nn.functional as F
 
+from comfy.cli_args import args as comfy_args
 import comfy.model_management
 import comfy.ops
 import comfy.quant_ops
@@ -61,6 +66,274 @@ def krea2_disable_rmw_attn() -> bool:
 
 def krea2_disable_tpc_kernels() -> bool:
     return os.environ.get("COMFY_HPU_KREA2_DISABLE_TPC_KERNELS", "0") == "1"
+
+
+def krea2_disable_int8_to_fp8() -> bool:
+    return os.environ.get("COMFY_HPU_KREA2_DISABLE_INT8_TO_FP8", "0") == "1"
+
+
+_KREA2_BLOCK_LINEAR_SUFFIXES = (
+    "attn.wq",
+    "attn.wk",
+    "attn.wv",
+    "attn.gate",
+    "attn.wo",
+    "mlp.gate",
+    "mlp.up",
+    "mlp.down",
+)
+
+
+def _make_fp8_comfy_quant_tensor() -> torch.Tensor:
+    return torch.tensor(list(b'{"format": "float8_e4m3fn"}'), dtype=torch.uint8)
+
+
+def _is_krea2_fp8_target_layer(rel_prefix: str) -> bool:
+    if rel_prefix.startswith("blocks."):
+        return True
+    if rel_prefix.startswith("txtfusion.") and rel_prefix != "txtfusion.projector" and not rel_prefix.endswith(".projector"):
+        return True
+    return False
+
+
+def _is_valid_hadamard_size(size: int) -> bool:
+    return size >= 4 and (size & (size - 1)) == 0 and (math.log(size, 4) % 1 == 0)
+
+
+def _build_convrot_hadamard_t(group_size: int, device: torch.device) -> torch.Tensor:
+    if not _is_valid_hadamard_size(group_size):
+        raise ValueError(f"Regular Hadamard size must be a power of 4, got {group_size}")
+    h4 = torch.tensor(
+        [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]],
+        dtype=torch.float32,
+        device="cpu",
+    )
+    h = h4
+    cur = 4
+    while cur < group_size:
+        h = torch.kron(h, h4)
+        cur *= 4
+    h_t = (h / (group_size ** 0.5)).T.contiguous()
+    return h_t.to(device=device) if device.type != "cpu" else h_t
+
+
+def _transcode_int8_weight_to_fp8_or_bf16(
+    weight_i8: torch.Tensor,
+    scale: torch.Tensor | None,
+    convrot: bool,
+    group_size: int,
+    to_fp8: bool,
+    work_device: torch.device,
+    h_cache: dict,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if not convrot and to_fp8 and (scale is None or scale.numel() == 1):
+        q_fp8 = comfy.quant_ops.hpu_int8_to_e4m3_direct(weight_i8)
+        if scale is None:
+            out_scale = torch.ones((), dtype=torch.float32)
+        else:
+            out_scale = scale.detach().to(device="cpu", dtype=torch.float32).reshape(())
+        return q_fp8, out_scale
+
+    with torch.no_grad():
+        q_dev = weight_i8.to(device=work_device)
+        wf = q_dev.float()
+        del q_dev
+        if scale is not None:
+            s_dev = scale.to(device=work_device, dtype=torch.float32)
+            wf = wf * s_dev
+            del s_dev
+        if convrot:
+            out_f, in_f = wf.shape
+            cache_key = (group_size, work_device)
+            h_t = h_cache.get(cache_key)
+            if h_t is None:
+                h_t = _build_convrot_hadamard_t(group_size, work_device)
+                h_cache[cache_key] = h_t
+            wf = torch.matmul(wf.reshape(out_f, in_f // group_size, group_size), h_t).reshape(out_f, in_f)
+        if not to_fp8:
+            out_bf16 = wf.to(device="cpu", dtype=torch.bfloat16).contiguous()
+            del wf
+            return out_bf16, None
+        sc = wf.abs().amax().clamp_min(1e-12) / 224.0
+        q_fp8_dev = (wf / sc).to(torch.float8_e4m3fn)
+        del wf
+        q_fp8 = q_fp8_dev.to(device="cpu").contiguous()
+        out_scale = sc.to(device="cpu", dtype=torch.float32).reshape(())
+        del q_fp8_dev, sc
+        return q_fp8, out_scale
+
+
+def prepare_krea2_hpu_fp8_state_dict(
+    sd: dict,
+    model_config,
+    load_device: torch.device | None,
+    prefix: str = "",
+    requested_dtype=None,
+) -> bool:
+    """Promote raw unscaled FP8 or transcode INT8/ConvRot Krea2 checkpoints to native HPU FP8."""
+    if load_device is None or load_device.type != "hpu" or krea2_opt_disabled():
+        return False
+    import comfy.supported_models
+
+    if not isinstance(model_config, comfy.supported_models.Krea2):
+        return False
+    if requested_dtype not in (None, torch.float8_e4m3fn):
+        return False
+    if any(
+        (
+            comfy_args.fp32_unet,
+            comfy_args.fp64_unet,
+            comfy_args.bf16_unet,
+            comfy_args.fp16_unet,
+            comfy_args.fp8_e5m2_unet,
+            comfy_args.fp8_e8m0fnu_unet,
+        )
+    ):
+        return False
+
+    n_blocks = int(model_config.unet_config.get("layers", 28))
+    req_keys = [
+        f"{prefix}blocks.{b}.{sub}.weight"
+        for b in range(n_blocks)
+        for sub in _KREA2_BLOCK_LINEAR_SUFFIXES
+    ]
+
+    # Branch A: Raw unscaled FP8 (no quant_config, all block Linears are raw F8_E4M3).
+    if model_config.quant_config is None:
+        if any(f"{k[:-len('.weight')]}.weight_scale" in sd for k in req_keys):
+            return False
+        if not all(
+            k in sd and sd[k].ndim == 2 and sd[k].dtype == torch.float8_e4m3fn
+            for k in req_keys
+        ):
+            return False
+        t0 = time.monotonic()
+        promoted = 0
+        cast_non_linear = 0
+        for k in list(sd.keys()):
+            if not k.startswith(prefix):
+                continue
+            rel = k[len(prefix):]
+            val = sd[k]
+            if (
+                rel.endswith(".weight")
+                and val.ndim == 2
+                and val.dtype == torch.float8_e4m3fn
+                and _is_krea2_fp8_target_layer(rel[:-len(".weight")])
+            ):
+                layer_key = k[:-len(".weight")]
+                q_scaled, scale = comfy.quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(val)
+                sd[k] = q_scaled
+                sd[f"{layer_key}.weight_scale"] = scale
+                sd[f"{layer_key}.comfy_quant"] = _make_fp8_comfy_quant_tensor()
+                promoted += 1
+            elif val.dtype == torch.float8_e4m3fn:
+                sd[k] = val.to(torch.bfloat16)
+                cast_non_linear += 1
+        model_config.quant_config = {"mixed_ops": True, "formats": ["float8_e4m3fn"]}
+        logging.info(
+            "Krea2 HPU: promoted unscaled FP8 checkpoint to native HPU FP8 (%d layers, %d aux -> bf16, %.2fs)",
+            promoted,
+            cast_non_linear,
+            time.monotonic() - t0,
+        )
+        return True
+
+    # Branch B: Plain INT8 or ConvRot INT8 -> native HPU FP8.
+    formats = model_config.quant_config.get("formats", [])
+    if "int8_tensorwise" not in formats or krea2_disable_int8_to_fp8():
+        return False
+
+    cq_suffix = ".comfy_quant"
+    layer_confs: dict[str, dict] = {}
+    for k, v in sd.items():
+        if k.startswith(prefix) and k.endswith(cq_suffix):
+            layer_key = k[:-len(cq_suffix)]
+            layer_confs[layer_key] = json.loads(v.numpy().tobytes())
+
+    req_layers = [k[:-len(".weight")] for k in req_keys]
+    if not all(
+        lk in layer_confs and layer_confs[lk].get("format") in ("int8_tensorwise", "float8_e4m3fn")
+        for lk in req_layers
+    ):
+        return False
+
+    int8_layers = []
+    needs_device_math = False
+    for lk, conf in sorted(layer_confs.items()):
+        if conf.get("format") != "int8_tensorwise":
+            continue
+        w_key = f"{lk}.weight"
+        s_key = f"{lk}.weight_scale"
+        if w_key not in sd or sd[w_key].dtype != torch.int8:
+            return False
+        w = sd[w_key]
+        scale = sd.get(s_key)
+        params_conf = conf.get("params", {}) if isinstance(conf.get("params"), dict) else {}
+        convrot = bool(conf.get("convrot", params_conf.get("convrot", False)))
+        group_size = int(conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256)))
+        if convrot and (w.ndim != 2 or not _is_valid_hadamard_size(group_size) or (w.shape[1] % group_size) != 0):
+            return False
+        rel_layer = lk[len(prefix):]
+        to_fp8 = _is_krea2_fp8_target_layer(rel_layer)
+        if convrot or not to_fp8 or (scale is not None and scale.numel() != 1):
+            needs_device_math = True
+        int8_layers.append((lk, convrot, group_size, to_fp8))
+
+    if not int8_layers:
+        return False
+
+    work_device = torch.device("cpu")
+    if needs_device_math and hasattr(torch, "hpu") and torch.hpu.is_available():
+        try:
+            if comfy.model_management.get_free_memory(load_device) >= (1536 << 20):
+                work_device = load_device
+        except Exception:
+            work_device = torch.device("cpu")
+
+    t0 = time.monotonic()
+    h_cache: dict = {}
+    fp8_count = 0
+    bf16_count = 0
+    try:
+        for lk, convrot, group_size, to_fp8 in int8_layers:
+            w_key = f"{lk}.weight"
+            s_key = f"{lk}.weight_scale"
+            cq_key = f"{lk}.comfy_quant"
+            q_out, sc_out = _transcode_int8_weight_to_fp8_or_bf16(
+                sd[w_key], sd.get(s_key), convrot, group_size, to_fp8, work_device, h_cache
+            )
+            if to_fp8:
+                sd[w_key] = q_out
+                sd[s_key] = sc_out
+                sd[cq_key] = _make_fp8_comfy_quant_tensor()
+                fp8_count += 1
+            else:
+                sd[w_key] = q_out
+                sd.pop(s_key, None)
+                sd.pop(cq_key, None)
+                bf16_count += 1
+    finally:
+        h_cache.clear()
+        if work_device.type == "hpu":
+            torch.hpu.synchronize()
+
+    remaining_formats = set()
+    for k, v in sd.items():
+        if k.startswith(prefix) and k.endswith(cq_suffix):
+            remaining_formats.add(json.loads(v.numpy().tobytes())["format"])
+    if remaining_formats:
+        model_config.quant_config = {"mixed_ops": True, "formats": sorted(remaining_formats)}
+    else:
+        model_config.quant_config = None
+    logging.info(
+        "Krea2 HPU: transcoded %d INT8 layers to native HPU FP8 (%d non-block -> bf16, device=%s, %.2fs)",
+        fp8_count,
+        bf16_count,
+        work_device,
+        time.monotonic() - t0,
+    )
+    return True
 
 
 @lru_cache(maxsize=4)

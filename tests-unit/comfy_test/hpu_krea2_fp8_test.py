@@ -970,3 +970,365 @@ def test_phase4_env_fallbacks_and_bs2(krea2_env, monkeypatch):
         for ev in pending:
             ev.synchronize()
         assert got.shape == x1.shape and torch.isfinite(got.cpu().float()).all()
+
+
+def _make_mini_krea2_config(features=256, txtdim=128):
+    from comfy import supported_models
+
+    cfg = supported_models.Krea2(
+        {
+            "image_model": "krea2",
+            "features": features,
+            "tdim": 64,
+            "txtdim": txtdim,
+            "heads": 4,
+            "kvheads": 1,
+            "multiplier": 2,
+            "layers": 1,
+            "patch": 2,
+            "channels": 16,
+            "bias": False,
+            "theta": 1000,
+            "txtlayers": 2,
+            "txtheads": 4,
+            "txtkvheads": 2,
+        }
+    )
+    return cfg
+
+
+def _make_mini_dit_float_sd(features=256, heads=4, kvheads=1, multiplier=2, txtdim=128, seed=202):
+    torch.manual_seed(seed)
+    tmp_dit = krea2_model.SingleStreamDiT(
+        features=features, tdim=64, txtdim=txtdim, heads=heads, kvheads=kvheads, multiplier=multiplier,
+        layers=1, patch=2, channels=16, bias=False, theta=1000, txtlayers=2,
+        txtheads=4, txtkvheads=2, device="cpu", dtype=torch.bfloat16, operations=ops.disable_weight_init,
+    )
+    sd = {}
+    for name, p in tmp_dit.named_parameters():
+        if name.endswith(".scale"):
+            sd[name] = torch.randn(p.shape, dtype=torch.bfloat16) * 0.05
+        elif p.ndim == 2:
+            sd[name] = torch.randn(p.shape, dtype=torch.bfloat16) * 0.04
+        else:
+            sd[name] = torch.randn(p.shape, dtype=torch.bfloat16) * 0.02
+    return sd
+
+
+def test_e4m3_pow2_scale_lossless_and_gt240():
+    for amax in (0.75, 1.25, 1.875, 3.5, 52.0):
+        torch.manual_seed(int(amax * 100))
+        raw = (torch.randn(1024, 512) * (amax * 0.08)).clamp(-amax, amax).to(torch.float8_e4m3fn)
+        raw[0, 0] = torch.tensor(amax, dtype=torch.float8_e4m3fn)
+        q_c, s_c = quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(raw, _use_c=True)
+        q_np, s_np = quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(raw, _use_c=False)
+        assert torch.equal(q_c.view(torch.uint8), q_np.view(torch.uint8))
+        assert float(s_c.item()) == float(s_np.item())
+        assert float(q_c.float().abs().max().item()) <= 224.0
+        # Exact bit-for-bit lossless reconstruction for amax <= 224.0
+        rec = q_c.float() * s_c
+        assert float((rec - raw.float()).abs().max().item()) == 0.0
+        mag = q_c.view(torch.uint8) & 0x7F
+        assert int(((mag > 0) & (mag < 8)).sum().item()) == 0 or amax <= 52.0
+
+    # Above 240.0 must halve safely into <= 224.0
+    hi = torch.tensor([448.0, -448.0, 256.0, 1.0, 0.0], dtype=torch.float8_e4m3fn)
+    q_hi, s_hi = quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(hi)
+    assert float(q_hi.float().abs().max().item()) <= 224.0
+    assert float(s_hi.item()) == 2.0
+
+    # All-zero tensor
+    z = torch.zeros(16, 16, dtype=torch.float8_e4m3fn)
+    q_z, s_z = quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(z)
+    assert float(s_z.item()) == 1.0 and int(q_z.view(torch.uint8).sum().item()) == 0
+
+
+def test_int8_to_e4m3_direct_256_parity():
+    all_i8 = torch.arange(-128, 128, dtype=torch.int8)
+    q_c = quant_ops.hpu_int8_to_e4m3_direct(all_i8, _use_c=True)
+    q_np = quant_ops.hpu_int8_to_e4m3_direct(all_i8, _use_c=False)
+    ref = all_i8.float().to(torch.float8_e4m3fn)
+    assert torch.equal(q_c.view(torch.uint8), q_np.view(torch.uint8))
+    assert torch.equal(q_c.view(torch.uint8), ref.view(torch.uint8))
+    assert float(q_c.float().abs().max().item()) <= 128.0
+
+
+def test_prepare_krea2_unscaled_fp8_state_dict(krea2_env, monkeypatch):
+    _require_krea2_tpc()
+    float_sd = _make_mini_dit_float_sd(features=512, heads=4, kvheads=1, multiplier=2, txtdim=256, seed=303)
+    raw_sd = {k: v.to(torch.float8_e4m3fn) for k, v in float_sd.items()}
+
+    # Explicit dtype override or disable env must skip promotion.
+    cfg_skip = _make_mini_krea2_config(features=512, txtdim=256)
+    assert not krea2_hpu.prepare_krea2_hpu_fp8_state_dict(
+        dict(raw_sd), cfg_skip, torch.device("hpu"), prefix="", requested_dtype=torch.bfloat16
+    )
+    assert cfg_skip.quant_config is None
+    monkeypatch.setenv("COMFY_HPU_DISABLE_KREA2_OPT", "1")
+    assert not krea2_hpu.prepare_krea2_hpu_fp8_state_dict(
+        dict(raw_sd), cfg_skip, torch.device("hpu"), prefix=""
+    )
+    monkeypatch.setenv("COMFY_HPU_DISABLE_KREA2_OPT", "0")
+
+    # Promote raw unscaled FP8 -> native HPU FP8.
+    cfg = _make_mini_krea2_config(features=512, txtdim=256)
+    sd_promoted = dict(raw_sd)
+    assert krea2_hpu.prepare_krea2_hpu_fp8_state_dict(sd_promoted, cfg, torch.device("hpu"), prefix="")
+    assert cfg.quant_config == {"mixed_ops": True, "formats": ["float8_e4m3fn"]}
+    assert sd_promoted["blocks.0.attn.wq.weight"].dtype == torch.float8_e4m3fn
+    assert "blocks.0.attn.wq.weight_scale" in sd_promoted
+    assert "blocks.0.attn.wq.comfy_quant" in sd_promoted
+    assert sd_promoted["blocks.0.prenorm.scale"].dtype == torch.bfloat16
+    assert sd_promoted["txtfusion.projector.weight"].dtype == torch.bfloat16
+
+    fp8_ops = ops.mixed_precision_ops(cfg.quant_config, torch.bfloat16, load_device=torch.device("hpu"))
+    dit_fp8 = krea2_model.SingleStreamDiT(
+        features=512, tdim=64, txtdim=256, heads=4, kvheads=1, multiplier=2,
+        layers=1, patch=2, channels=16, bias=False, theta=1000, txtlayers=2,
+        txtheads=4, txtkvheads=2, device="cpu", dtype=torch.bfloat16, operations=fp8_ops,
+    )
+    res = dit_fp8.load_state_dict(sd_promoted, strict=True)
+    assert not res.missing_keys and not res.unexpected_keys
+    dit_fp8 = dit_fp8.to("hpu").eval()
+
+    dit_ref = krea2_model.SingleStreamDiT(
+        features=512, tdim=64, txtdim=256, heads=4, kvheads=1, multiplier=2,
+        layers=1, patch=2, channels=16, bias=False, theta=1000, txtlayers=2,
+        txtheads=4, txtkvheads=2, device="cpu", dtype=torch.bfloat16, operations=ops.disable_weight_init,
+    )
+    dit_ref.load_state_dict({k: v.to(torch.bfloat16) for k, v in raw_sd.items()}, strict=True)
+    dit_ref = dit_ref.to("hpu").eval()
+
+    torch.manual_seed(7)
+    x = torch.randn(1, 16, 16, 16, device="hpu", dtype=torch.bfloat16) * 0.2
+    t = torch.tensor([0.5], device="hpu", dtype=torch.float32)
+    ctx = torch.randn(1, 16, 512, device="hpu", dtype=torch.bfloat16) * 0.2
+    with torch.inference_mode():
+        _, _, pe_cs = krea2_hpu.get_krea2_rope_tables(dit_fp8.pe_embedder, 16, 8, 8, torch.device("hpu"))
+        dummy_tok = torch.zeros(1, 80, 512, device="hpu", dtype=torch.bfloat16)
+        assert krea2_hpu.can_run_compiled_block(dit_fp8.blocks[0], dummy_tok, {}) == "fp8"
+        assert krea2_hpu.can_use_tpc_kernels(dit_fp8.blocks[0], dummy_tok, "fp8", pe_cs)
+        got = dit_fp8(x, t, ctx)
+        ref = dit_ref(x, t, ctx)
+        rrmse = float((got.cpu().float() - ref.cpu().float()).norm() / ref.cpu().float().norm())
+        assert rrmse < 0.04, f"unscaled FP8 promotion RRMSE={rrmse:.5f}"
+
+
+def test_prepare_krea2_plain_int8_state_dict(krea2_env, monkeypatch):
+    _require_krea2_tpc()
+    float_sd = _make_mini_dit_float_sd(features=256, heads=4, kvheads=1, multiplier=2, txtdim=128, seed=404)
+    int8_sd = dict(float_sd)
+    cq_plain = torch.tensor(list(b'{"format": "int8_tensorwise"}'), dtype=torch.uint8)
+    for k, v in list(float_sd.items()):
+        if k.startswith("blocks.") and k.endswith(".weight") and v.ndim == 2:
+            lk = k[:-len(".weight")]
+            sc = v.float().abs().amax().clamp_min(1e-12) / 127.0
+            int8_sd[k] = (v.float() / sc).round().clamp(-127, 127).to(torch.int8)
+            int8_sd[f"{lk}.weight_scale"] = sc
+            int8_sd[f"{lk}.comfy_quant"] = cq_plain.clone()
+
+    cfg_dis = _make_mini_krea2_config()
+    cfg_dis.quant_config = {"mixed_ops": True, "formats": ["int8_tensorwise"]}
+    monkeypatch.setenv("COMFY_HPU_KREA2_DISABLE_INT8_TO_FP8", "1")
+    assert not krea2_hpu.prepare_krea2_hpu_fp8_state_dict(dict(int8_sd), cfg_dis, torch.device("hpu"))
+    monkeypatch.setenv("COMFY_HPU_KREA2_DISABLE_INT8_TO_FP8", "0")
+
+    cfg = _make_mini_krea2_config()
+    cfg.quant_config = {"mixed_ops": True, "formats": ["int8_tensorwise"]}
+    sd_out = dict(int8_sd)
+    assert krea2_hpu.prepare_krea2_hpu_fp8_state_dict(sd_out, cfg, torch.device("hpu"))
+    assert cfg.quant_config == {"mixed_ops": True, "formats": ["float8_e4m3fn"]}
+    assert sd_out["blocks.0.attn.wq.weight"].dtype == torch.float8_e4m3fn
+    assert torch.allclose(sd_out["blocks.0.attn.wq.weight_scale"], int8_sd["blocks.0.attn.wq.weight_scale"])
+
+    fp8_ops = ops.mixed_precision_ops(cfg.quant_config, torch.bfloat16, load_device=torch.device("hpu"))
+    dit_fp8 = krea2_model.SingleStreamDiT(
+        features=256, tdim=64, txtdim=128, heads=4, kvheads=1, multiplier=2,
+        layers=1, patch=2, channels=16, bias=False, theta=1000, txtlayers=2,
+        txtheads=4, txtkvheads=2, device="cpu", dtype=torch.bfloat16, operations=fp8_ops,
+    )
+    dit_fp8.load_state_dict(sd_out, strict=True)
+    dit_fp8 = dit_fp8.to("hpu").eval()
+
+    ref_sd = dict(float_sd)
+    for k, v in int8_sd.items():
+        if k.startswith("blocks.") and k.endswith(".weight") and v.dtype == torch.int8:
+            lk = k[:-len(".weight")]
+            ref_sd[k] = (v.float() * int8_sd[f"{lk}.weight_scale"]).to(torch.bfloat16)
+    dit_ref = krea2_model.SingleStreamDiT(
+        features=256, tdim=64, txtdim=128, heads=4, kvheads=1, multiplier=2,
+        layers=1, patch=2, channels=16, bias=False, theta=1000, txtlayers=2,
+        txtheads=4, txtkvheads=2, device="cpu", dtype=torch.bfloat16, operations=ops.disable_weight_init,
+    )
+    dit_ref.load_state_dict(ref_sd, strict=True)
+    dit_ref = dit_ref.to("hpu").eval()
+
+    torch.manual_seed(9)
+    x = torch.randn(1, 16, 16, 16, device="hpu", dtype=torch.bfloat16) * 0.2
+    t = torch.tensor([0.5], device="hpu", dtype=torch.float32)
+    ctx = torch.randn(1, 16, 256, device="hpu", dtype=torch.bfloat16) * 0.2
+    with torch.inference_mode():
+        dummy_tok = torch.zeros(1, 80, 256, device="hpu", dtype=torch.bfloat16)
+        assert krea2_hpu.can_run_compiled_block(dit_fp8.blocks[0], dummy_tok, {}) == "fp8"
+        got = dit_fp8(x, t, ctx)
+        ref = dit_ref(x, t, ctx)
+        rrmse = float((got.cpu().float() - ref.cpu().float()).norm() / ref.cpu().float().norm())
+        assert rrmse < 0.04, f"plain INT8->FP8 RRMSE={rrmse:.5f}"
+
+
+def test_prepare_krea2_convrot_int8_state_dict_hpu_parity(krea2_env):
+    _require_krea2_tpc()
+    from comfy_kitchen.backends.eager.quantization import DTYPE_TO_CODE, dequantize_int8_convrot_weight_dtype
+
+    float_sd = _make_mini_dit_float_sd(features=512, heads=4, kvheads=1, multiplier=2, txtdim=256, seed=505)
+    # Build ConvRot INT8 checkpoint including quantized non-block layers (last.linear, tmlp.2).
+    convrot_sd = dict(float_sd)
+    cq_rot = torch.tensor(
+        list(json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}).encode()),
+        dtype=torch.uint8,
+    )
+    h_t = krea2_hpu._build_convrot_hadamard_t(256, torch.device("cpu"))
+    ref_deq_sd = dict(float_sd)
+    for k, v in list(float_sd.items()):
+        if not (k.endswith(".weight") and v.ndim == 2 and v.shape[1] % 256 == 0):
+            continue
+        if (k.startswith(("blocks.", "txtfusion.")) and not k.endswith("projector.weight")) or k in ("last.linear.weight", "tmlp.2.weight"):
+            lk = k[:-len(".weight")]
+            wf = v.float()
+            w_rot = torch.matmul(wf.reshape(wf.shape[0], wf.shape[1] // 256, 256), h_t.T.contiguous()).reshape(wf.shape)
+            sc = w_rot.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 127.0
+            wi = (w_rot / sc).round().clamp(-127, 127).to(torch.int8)
+            convrot_sd[k] = wi
+            convrot_sd[f"{lk}.weight_scale"] = sc
+            convrot_sd[f"{lk}.comfy_quant"] = cq_rot.clone()
+            # Parity check against comfy_kitchen eager reference
+            ck_ref = dequantize_int8_convrot_weight_dtype(wi, sc, 256, DTYPE_TO_CODE[torch.float32])
+            h_cache = {}
+            q_fp8, sc_fp8 = krea2_hpu._transcode_int8_weight_to_fp8_or_bf16(
+                wi, sc, True, 256, True, torch.device("hpu"), h_cache
+            )
+            h_cache.clear()
+            assert float(q_fp8.float().abs().max().item()) <= 224.0
+            rec = q_fp8.float() * sc_fp8
+            rrmse_w = float((rec - ck_ref).norm() / ck_ref.norm())
+            assert rrmse_w < 0.035, f"{lk} weight RRMSE={rrmse_w:.5f}"
+            ref_deq_sd[k] = ck_ref.to(torch.bfloat16)
+
+    cfg = _make_mini_krea2_config(features=512, txtdim=256)
+    cfg.quant_config = {"mixed_ops": True, "formats": ["int8_tensorwise"]}
+    sd_out = dict(convrot_sd)
+    assert krea2_hpu.prepare_krea2_hpu_fp8_state_dict(sd_out, cfg, torch.device("hpu"))
+    assert cfg.quant_config == {"mixed_ops": True, "formats": ["float8_e4m3fn"]}
+    assert sd_out["blocks.0.attn.wq.weight"].dtype == torch.float8_e4m3fn
+    assert sd_out["last.linear.weight"].dtype == torch.bfloat16
+    assert "last.linear.comfy_quant" not in sd_out and "last.linear.weight_scale" not in sd_out
+    assert sd_out["tmlp.2.weight"].dtype == torch.bfloat16
+    assert "tmlp.2.comfy_quant" not in sd_out and "tmlp.2.weight_scale" not in sd_out
+
+    fp8_ops = ops.mixed_precision_ops(cfg.quant_config, torch.bfloat16, load_device=torch.device("hpu"))
+    dit_fp8 = krea2_model.SingleStreamDiT(
+        features=512, tdim=64, txtdim=256, heads=4, kvheads=1, multiplier=2,
+        layers=1, patch=2, channels=16, bias=False, theta=1000, txtlayers=2,
+        txtheads=4, txtkvheads=2, device="cpu", dtype=torch.bfloat16, operations=fp8_ops,
+    )
+    res = dit_fp8.load_state_dict(sd_out, strict=True)
+    assert not res.missing_keys and not res.unexpected_keys
+    dit_fp8 = dit_fp8.to("hpu").eval()
+
+    dit_ref = krea2_model.SingleStreamDiT(
+        features=512, tdim=64, txtdim=256, heads=4, kvheads=1, multiplier=2,
+        layers=1, patch=2, channels=16, bias=False, theta=1000, txtlayers=2,
+        txtheads=4, txtkvheads=2, device="cpu", dtype=torch.bfloat16, operations=ops.disable_weight_init,
+    )
+    dit_ref.load_state_dict(ref_deq_sd, strict=True)
+    dit_ref = dit_ref.to("hpu").eval()
+
+    torch.manual_seed(11)
+    x = torch.randn(1, 16, 16, 16, device="hpu", dtype=torch.bfloat16) * 0.2
+    t = torch.tensor([0.5], device="hpu", dtype=torch.float32)
+    ctx = torch.randn(1, 16, 512, device="hpu", dtype=torch.bfloat16) * 0.2
+    with torch.inference_mode():
+        _, _, pe_cs = krea2_hpu.get_krea2_rope_tables(dit_fp8.pe_embedder, 16, 8, 8, torch.device("hpu"))
+        dummy_tok = torch.zeros(1, 80, 512, device="hpu", dtype=torch.bfloat16)
+        assert krea2_hpu.can_run_compiled_block(dit_fp8.blocks[0], dummy_tok, {}) == "fp8"
+        assert krea2_hpu.can_use_tpc_kernels(dit_fp8.blocks[0], dummy_tok, "fp8", pe_cs)
+        got = dit_fp8(x, t, ctx)
+        ref = dit_ref(x, t, ctx)
+        rrmse = float((got.cpu().float() - ref.cpu().float()).norm() / ref.cpu().float().norm())
+        assert rrmse < 0.05, f"convrot INT8->FP8 RRMSE={rrmse:.5f}"
+
+
+def test_convert_krea2_fp8_cli_all_formats(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from scripts.gaudi import convert_krea2_fp8
+
+    float_sd = _make_mini_dit_float_sd(features=256, heads=4, kvheads=1, multiplier=2, txtdim=256, seed=606)
+    pref = "model.diffusion_model."
+    h_t = krea2_hpu._build_convrot_hadamard_t(256, torch.device("cpu"))
+
+    # 1. BF16
+    src_bf16 = tmp_path / "bf16.safetensors"
+    dst_bf16 = tmp_path / "bf16_fp8.safetensors"
+    save_file(float_sd, str(src_bf16))
+    info = convert_krea2_fp8.convert(src_bf16, dst_bf16)
+    assert info["stats"]["fp8_from_float"] > 0
+    with pytest.raises(FileExistsError):
+        convert_krea2_fp8.convert(src_bf16, dst_bf16)
+
+    # 2. Raw unscaled FP8
+    src_raw = tmp_path / "raw_fp8.safetensors"
+    dst_raw = tmp_path / "raw_fp8_out.safetensors"
+    save_file({f"{pref}{k}": v.to(torch.float8_e4m3fn) for k, v in float_sd.items()}, str(src_raw))
+    info = convert_krea2_fp8.convert(src_raw, dst_raw)
+    assert info["stats"]["fp8_from_raw_fp8"] > 0 and info["stats"]["bf16_from_raw_fp8"] > 0
+
+    # 3. Plain scalar INT8
+    src_i8 = tmp_path / "plain_i8.safetensors"
+    dst_i8 = tmp_path / "plain_i8_out.safetensors"
+    sd_i8 = {f"{pref}{k}": v for k, v in float_sd.items()}
+    cq_plain = torch.tensor(list(b'{"format": "int8_tensorwise"}'), dtype=torch.uint8)
+    for k, v in float_sd.items():
+        if k.startswith("blocks.") and k.endswith(".weight") and v.ndim == 2:
+            lk = f"{pref}{k[:-len('.weight')]}"
+            sc = v.float().abs().amax().clamp_min(1e-12) / 127.0
+            sd_i8[f"{pref}{k}"] = (v.float() / sc).round().clamp(-127, 127).to(torch.int8)
+            sd_i8[f"{lk}.weight_scale"] = sc
+            sd_i8[f"{lk}.comfy_quant"] = cq_plain.clone()
+    save_file(sd_i8, str(src_i8))
+    info = convert_krea2_fp8.convert(src_i8, dst_i8)
+    assert info["stats"]["fp8_from_int8_direct"] == 8
+
+    # 4. ConvRot INT8 via _quantization_metadata including non-block layer
+    src_rot = tmp_path / "convrot_i8.safetensors"
+    dst_rot = tmp_path / "convrot_i8_out.safetensors"
+    sd_rot = {f"{pref}{k}": v for k, v in float_sd.items()}
+    qm_layers = {}
+    for k, v in float_sd.items():
+        if ((k.startswith(("blocks.", "txtfusion.")) and not k.endswith("projector.weight")) or k == "last.linear.weight") and k.endswith(".weight") and v.ndim == 2 and v.shape[1] % 256 == 0:
+            lk = f"{pref}{k[:-len('.weight')]}"
+            wf = v.float()
+            w_rot = torch.matmul(wf.reshape(wf.shape[0], wf.shape[1] // 256, 256), h_t.T.contiguous()).reshape(wf.shape)
+            sc = w_rot.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 127.0
+            sd_rot[f"{pref}{k}"] = (w_rot / sc).round().clamp(-127, 127).to(torch.int8)
+            sd_rot[f"{lk}.weight_scale"] = sc
+            qm_layers[lk] = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+    save_file(sd_rot, str(src_rot), metadata={"_quantization_metadata": json.dumps({"format_version": "1.0", "layers": qm_layers})})
+    info = convert_krea2_fp8.convert(src_rot, dst_rot)
+    assert info["stats"]["bf16_from_int8"] == 1 and info["stats"]["fp8_from_int8_fp32"] > 0
+
+    for dst in (dst_bf16, dst_raw, dst_i8, dst_rot):
+        with safe_open(str(dst), framework="pt", device="cpu") as h:
+            meta = h.metadata() or {}
+            qm = json.loads(meta["_quantization_metadata"])
+            assert qm["format_version"] == "1.0"
+            assert not any(k.endswith(".comfy_quant") for k in h.keys())
+            for lk, conf in qm["layers"].items():
+                assert conf == {"format": "float8_e4m3fn"}
+                w = h.get_tensor(f"{lk}.weight")
+                assert w.dtype == torch.float8_e4m3fn
+                assert float(w.float().abs().max().item()) <= 224.0
+                sc = h.get_tensor(f"{lk}.weight_scale")
+                assert sc.ndim == 0 and sc.dtype == torch.float32
+            assert h.get_tensor("blocks.0.prenorm.scale").dtype == torch.bfloat16
+

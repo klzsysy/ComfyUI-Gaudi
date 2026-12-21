@@ -1466,12 +1466,17 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
 
         # Per-format scales; fp8 dtype views handle both legacy uint8-on-disk and native fp8.
         if module.quant_format in ("float8_e4m3fn", "float8_e5m2"):
-            scales = {"scale": pop_scale("weight_scale")}
+            scale = pop_scale("weight_scale")
             if module.quant_format == "float8_e4m3fn" and module._hpu_fp8:
+                if scale is None:
+                    scale = torch.ones((), device=device, dtype=torch.float32)
+                elif scale.ndim > 0 and scale.numel() == 1:
+                    scale = scale.reshape(())
                 # Decode checkpoint bytes on CPU before entering Gaudi2's narrower range.
-                weight, scales["scale"] = quant_ops.hpu_rescale_e4m3_weight_for_gaudi2(weight, scales["scale"])
+                weight, scale = quant_ops.hpu_rescale_e4m3_weight_for_gaudi2(weight, scale)
                 module.layout_type = "HPUFP8E4M3Layout"
                 layout_cls = get_layout_class(module.layout_type)
+            scales = {"scale": scale}
         elif module.quant_format == "mxfp8":
             bs = pop_scale("weight_scale", torch.float8_e8m0fnu)
             if bs is None:

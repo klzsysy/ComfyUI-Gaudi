@@ -1,7 +1,9 @@
 import concurrent.futures
 import ctypes
+from functools import lru_cache
 import hashlib
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -105,6 +107,19 @@ _E4M3_HALF_U8_LUT_NP = (
     .numpy()
     .copy()
 )
+_E4M3_MAG_FLOAT_NP = (
+    torch.arange(128, dtype=torch.uint8).view(torch.float8_e4m3fn).float().numpy().copy()
+)
+_E4M3_MAG_FLOAT_NP[127] = 0.0
+_INT8_TO_E4M3_U8_LUT_NP = (
+    torch.arange(256, dtype=torch.uint8)
+    .view(torch.int8)
+    .float()
+    .to(torch.float8_e4m3fn)
+    .view(torch.uint8)
+    .numpy()
+    .copy()
+)
 
 _E4M3_RESCALE_C_SOURCE = r"""
 #include <stddef.h>
@@ -121,6 +136,32 @@ int e4m3_needs_rescale_u8(const uint8_t* src, size_t n) {
         }
     }
     return 0;
+}
+
+uint8_t e4m3_max_finite_mag_u8(const uint8_t* src, size_t n) {
+    uint8_t max_m = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t m = src[i] & 0x7Fu;
+        if (m < 127u && m > max_m) {
+            max_m = m;
+            if (max_m == 126u) {
+                return 126u;
+            }
+        }
+    }
+    return max_m;
+}
+
+void u8_apply_lut256(const uint8_t* src, uint8_t* dst, const uint8_t* lut, size_t n, int num_threads) {
+    if (num_threads < 1) {
+        num_threads = 1;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(num_threads) if(n >= 1048576)
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = lut[src[i]];
+    }
 }
 
 void e4m3_halve_u8(const uint8_t* src, uint8_t* dst, size_t n, int num_threads) {
@@ -192,6 +233,10 @@ def _get_hpu_e4m3_rescale_lib():
             lib = ctypes.CDLL(so_path)
             lib.e4m3_needs_rescale_u8.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
             lib.e4m3_needs_rescale_u8.restype = ctypes.c_int
+            lib.e4m3_max_finite_mag_u8.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.e4m3_max_finite_mag_u8.restype = ctypes.c_uint8
+            lib.u8_apply_lut256.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            lib.u8_apply_lut256.restype = None
             lib.e4m3_halve_u8.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
             lib.e4m3_halve_u8.restype = None
             _E4M3_RESCALE_LIB = lib
@@ -239,6 +284,112 @@ def _hpu_e4m3_half_u8_lut(device):
         lut = torch.from_numpy(_E4M3_HALF_U8_LUT_NP).to(device)
         _HPU_E4M3_HALF_U8_LUTS[key] = lut
     return lut
+
+
+def _cpu_max_e4m3_finite_mag_np(arr):
+    flat = arr.ravel()
+    n = flat.size
+    step = 65536
+    max_m = 0
+    for i in range(0, n, step):
+        m = np.bitwise_and(flat[i:i + step], np.uint8(0x7F))
+        finite = m[m < np.uint8(127)]
+        if finite.size:
+            cand = int(finite.max())
+            if cand > max_m:
+                max_m = cand
+                if max_m == 126:
+                    return 126
+    return max_m
+
+
+def _apply_u8_lut_cpu(w_u8, lut_np, _use_c=True):
+    if not w_u8.is_contiguous():
+        w_u8 = w_u8.contiguous()
+    n = w_u8.numel()
+    out_t = torch.empty(w_u8.shape, dtype=torch.uint8)
+    lib = _get_hpu_e4m3_rescale_lib() if _use_c else None
+    threads = _hpu_e4m3_rescale_threads()
+    if lib is not None:
+        lib.u8_apply_lut256(w_u8.data_ptr(), out_t.data_ptr(), lut_np.ctypes.data, n, threads)
+        return out_t
+    flat = w_u8.numpy().ravel()
+    out = out_t.numpy().ravel()
+    if threads > 1 and n >= 1048576:
+        step = (n + threads - 1) // threads
+
+        def _apply_chunk(idx):
+            start = idx * step
+            end = min(n, start + step)
+            if start < end:
+                np.take(lut_np, flat[start:end], out=out[start:end])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+            list(pool.map(_apply_chunk, range(threads)))
+    else:
+        np.take(lut_np, flat, out=out)
+    return out_t
+
+
+@lru_cache(maxsize=32)
+def _e4m3_pow2_u8_lut_np(shift_exp: int):
+    lut = (
+        (torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float() * (2.0 ** shift_exp))
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .numpy()
+        .copy()
+    )
+    lut.setflags(write=False)
+    return lut
+
+
+def hpu_e4m3_pow2_scale_for_gaudi2(weight, _use_c=True):
+    """Promote E4M3FN weights by an exact power-of-two factor so finite values sit in <= 224.0."""
+    w_u8 = weight.view(torch.uint8)
+    if w_u8.numel() == 0:
+        return weight.view(torch.float8_e4m3fn), torch.ones((), dtype=torch.float32, device=weight.device)
+    if w_u8.device.type == "cpu":
+        if not w_u8.is_contiguous():
+            w_u8 = w_u8.contiguous()
+        lib = _get_hpu_e4m3_rescale_lib() if _use_c else None
+        if lib is not None:
+            max_mag = int(lib.e4m3_max_finite_mag_u8(w_u8.data_ptr(), w_u8.numel()))
+        else:
+            max_mag = _cpu_max_e4m3_finite_mag_np(w_u8.numpy())
+        if max_mag == 0:
+            return weight.view(torch.float8_e4m3fn), torch.ones((), dtype=torch.float32)
+        amax = float(_E4M3_MAG_FLOAT_NP[max_mag])
+        k = math.floor(math.log2(224.0 / amax))
+        if k == 0:
+            return weight.view(torch.float8_e4m3fn), torch.ones((), dtype=torch.float32)
+        out_t = _apply_u8_lut_cpu(w_u8, _e4m3_pow2_u8_lut_np(k), _use_c=_use_c)
+        return out_t.view(torch.float8_e4m3fn), torch.tensor(2.0 ** (-k), dtype=torch.float32)
+    mag = w_u8 & 0x7F
+    finite = mag < 127
+    if not bool(finite.any().item()):
+        return weight.view(torch.float8_e4m3fn), torch.ones((), dtype=torch.float32, device=weight.device)
+    amax = float(weight.view(torch.float8_e4m3fn).float().abs().masked_fill(~finite, 0.0).amax().item())
+    if amax == 0.0:
+        return weight.view(torch.float8_e4m3fn), torch.ones((), dtype=torch.float32, device=weight.device)
+    k = math.floor(math.log2(224.0 / amax))
+    if k == 0:
+        return weight.view(torch.float8_e4m3fn), torch.ones((), dtype=torch.float32, device=weight.device)
+    lut = torch.from_numpy(_e4m3_pow2_u8_lut_np(k)).to(w_u8.device)
+    rescaled = lut[w_u8.int()].view(torch.float8_e4m3fn)
+    return rescaled, torch.tensor(2.0 ** (-k), dtype=torch.float32, device=weight.device)
+
+
+def hpu_int8_to_e4m3_direct(weight, _use_c=True):
+    """Map INT8 [-128, 127] directly to E4M3FN bytes without changing scalar weight_scale."""
+    if weight.dtype != torch.int8:
+        raise ValueError(f"Expected int8 tensor, got {weight.dtype}")
+    if weight.numel() == 0:
+        return torch.empty(weight.shape, dtype=torch.float8_e4m3fn, device=weight.device)
+    if weight.device.type == "cpu":
+        out_t = _apply_u8_lut_cpu(weight.view(torch.uint8), _INT8_TO_E4M3_U8_LUT_NP, _use_c=_use_c)
+        return out_t.view(torch.float8_e4m3fn)
+    return weight.float().to(torch.float8_e4m3fn)
 
 
 def hpu_rescale_e4m3_weight_for_gaudi2(weight, scale, _use_c=True):
