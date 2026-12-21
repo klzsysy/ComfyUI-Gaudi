@@ -1332,3 +1332,111 @@ def test_convert_krea2_fp8_cli_all_formats(tmp_path):
                 assert sc.ndim == 0 and sc.dtype == torch.float32
             assert h.get_tensor("blocks.0.prenorm.scale").dtype == torch.bfloat16
 
+
+def test_e4m3_parallel_scan_large_tensors():
+    n = 2_097_152  # >= 1M triggers OpenMP parallel paths
+    raw_u8 = torch.full((n,), 100, dtype=torch.uint8)
+    raw_u8[7] = 127  # +NaN must be ignored
+    raw_u8[n // 2] = 0xFF  # -NaN must be ignored
+    raw_u8[n - 13] = 119  # max <= 224 (no rescale needed)
+    raw_f8 = raw_u8.view(torch.float8_e4m3fn)
+    lib = quant_ops._get_hpu_e4m3_rescale_lib()
+    if lib is not None:
+        assert int(lib.e4m3_max_finite_mag_u8(raw_u8.data_ptr(), n, 4)) == 119
+        assert int(lib.e4m3_needs_rescale_u8(raw_u8.data_ptr(), n, 4)) == 0
+    q_c, s_c = quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(raw_f8, _use_c=True)
+    q_np, s_np = quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(raw_f8, _use_c=False)
+    assert torch.equal(q_c.view(torch.uint8), q_np.view(torch.uint8))
+    assert float(s_c.item()) == float(s_np.item())
+    q_r, s_r = quant_ops.hpu_rescale_e4m3_weight_for_gaudi2(raw_f8, torch.tensor(1.0), _use_c=True)
+    assert float(s_r.item()) == 1.0 and q_r.data_ptr() == raw_f8.data_ptr()
+
+    # Place a single >240 finite value near the end (triggers parallel rescale).
+    hi_u8 = raw_u8.clone()
+    hi_u8[n - 3] = 0x80 | 122
+    hi_f8 = hi_u8.view(torch.float8_e4m3fn)
+    if lib is not None:
+        assert int(lib.e4m3_max_finite_mag_u8(hi_u8.data_ptr(), n, 4)) == 122
+        assert int(lib.e4m3_needs_rescale_u8(hi_u8.data_ptr(), n, 4)) == 1
+    q_h1, s_h1 = quant_ops.hpu_rescale_e4m3_weight_for_gaudi2(hi_f8, torch.tensor(1.0), _use_c=True)
+    q_h2, s_h2 = quant_ops.hpu_rescale_e4m3_weight_for_gaudi2(hi_f8, torch.tensor(1.0), _use_c=False)
+    assert torch.equal(q_h1.view(torch.uint8), q_h2.view(torch.uint8))
+    assert float(s_h1.item()) == float(s_h2.item()) == 2.0
+
+
+def test_prepare_krea2_convrot_pipeline_bit_exact_and_oversized_fallback(krea2_env, monkeypatch):
+    float_sd = _make_mini_dit_float_sd(features=512, heads=4, kvheads=1, multiplier=2, txtdim=256, seed=707)
+    cq_rot = torch.tensor(
+        list(json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}).encode()),
+        dtype=torch.uint8,
+    )
+    h_t = krea2_hpu._build_convrot_hadamard_t(256, torch.device("cpu"))
+    convrot_sd = dict(float_sd)
+    direct_ref = {}
+    h_cache = {}
+    for k, v in list(float_sd.items()):
+        if not (k.endswith(".weight") and v.ndim == 2 and v.shape[1] % 256 == 0):
+            continue
+        if (k.startswith(("blocks.", "txtfusion.")) and not k.endswith("projector.weight")) or k in ("last.linear.weight", "tmlp.2.weight"):
+            lk = k[:-len(".weight")]
+            wf = v.float()
+            w_rot = torch.matmul(wf.reshape(wf.shape[0], wf.shape[1] // 256, 256), h_t.T.contiguous()).reshape(wf.shape)
+            sc = w_rot.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 127.0
+            wi = (w_rot / sc).round().clamp(-127, 127).to(torch.int8)
+            convrot_sd[k] = wi
+            convrot_sd[f"{lk}.weight_scale"] = sc
+            convrot_sd[f"{lk}.comfy_quant"] = cq_rot.clone()
+            to_fp8 = krea2_hpu._is_krea2_fp8_target_layer(lk)
+            q_d, s_d = krea2_hpu._transcode_int8_weight_to_fp8_or_bf16(
+                wi, sc, True, 256, to_fp8, torch.device("hpu"), h_cache
+            )
+            direct_ref[lk] = (to_fp8, q_d, s_d)
+    h_cache.clear()
+
+    # Run pipelined path with normal stage cap AND tiny cap (forces oversized fallback).
+    for cap in (128 << 20, 128 << 10):
+        monkeypatch.setattr(krea2_hpu, "_MAX_PINNED_STAGE_BYTES", cap)
+        cfg = _make_mini_krea2_config(features=512, txtdim=256)
+        cfg.quant_config = {"mixed_ops": True, "formats": ["int8_tensorwise"]}
+        sd_out = dict(convrot_sd)
+        assert krea2_hpu.prepare_krea2_hpu_fp8_state_dict(sd_out, cfg, torch.device("hpu"))
+        for lk, (to_fp8, q_d, s_d) in direct_ref.items():
+            if to_fp8:
+                assert torch.equal(sd_out[f"{lk}.weight"].view(torch.uint8), q_d.view(torch.uint8)), f"cap={cap} mismatch on {lk}"
+                assert torch.equal(sd_out[f"{lk}.weight_scale"], s_d), f"cap={cap} scale mismatch on {lk}"
+            else:
+                assert torch.equal(sd_out[f"{lk}.weight"], q_d), f"cap={cap} bf16 mismatch on {lk}"
+                assert f"{lk}.weight_scale" not in sd_out and f"{lk}.comfy_quant" not in sd_out
+
+
+def test_convert_krea2_fp8_hpu_device(krea2_env, tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from scripts.gaudi import convert_krea2_fp8
+
+    float_sd = _make_mini_dit_float_sd(features=512, heads=4, kvheads=1, multiplier=2, txtdim=256, seed=808)
+    pref = "model.diffusion_model."
+    h_t = krea2_hpu._build_convrot_hadamard_t(256, torch.device("cpu"))
+    sd_rot = {f"{pref}{k}": v for k, v in float_sd.items()}
+    qm_layers = {}
+    for k, v in float_sd.items():
+        if ((k.startswith(("blocks.", "txtfusion.")) and not k.endswith("projector.weight")) or k == "last.linear.weight") and k.endswith(".weight") and v.ndim == 2 and v.shape[1] % 256 == 0:
+            lk = f"{pref}{k[:-len('.weight')]}"
+            wf = v.float()
+            w_rot = torch.matmul(wf.reshape(wf.shape[0], wf.shape[1] // 256, 256), h_t.T.contiguous()).reshape(wf.shape)
+            sc = w_rot.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 127.0
+            sd_rot[f"{pref}{k}"] = (w_rot / sc).round().clamp(-127, 127).to(torch.int8)
+            sd_rot[f"{lk}.weight_scale"] = sc
+            qm_layers[lk] = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+    src = tmp_path / "convrot_hpu_src.safetensors"
+    dst = tmp_path / "convrot_hpu_dst.safetensors"
+    save_file(sd_rot, str(src), metadata={"_quantization_metadata": json.dumps({"format_version": "1.0", "layers": qm_layers})})
+    info = convert_krea2_fp8.convert(src, dst, device="hpu")
+    assert info["stats"]["bf16_from_int8"] == 1 and info["stats"]["fp8_from_int8_fp32"] > 0
+    with safe_open(str(dst), framework="pt", device="cpu") as h:
+        qm = json.loads((h.metadata() or {})["_quantization_metadata"])
+        assert qm["format_version"] == "1.0"
+        assert h.get_tensor("last.linear.weight").dtype == torch.bfloat16
+        assert h.get_tensor("blocks.0.attn.wq.weight").dtype == torch.float8_e4m3fn
+
+

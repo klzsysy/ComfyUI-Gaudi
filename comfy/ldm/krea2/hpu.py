@@ -1,10 +1,15 @@
 """Gaudi2 HPU acceleration helpers for Krea2 SingleStreamDiT."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 from functools import lru_cache
 import json
 import logging
 import math
 import os
+import queue
+import sys
+import threading
 import time
 
 import torch
@@ -31,6 +36,284 @@ if hasattr(torch, "hpu"):
 _RMW_MIN_SEQLEN = 1280
 _RMW_MAX_QKNORM_PROD = 12.0
 _V_QUANT_CHUNKS = 8
+_PREFETCH_LOOKAHEAD = 4
+_MAX_PINNED_STAGE_BYTES = 128 << 20
+_MADVISE_WILLNEED = 3
+_LIBC_MADVISE = False
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _get_madvise_fn():
+    global _LIBC_MADVISE
+    if _LIBC_MADVISE is not False:
+        return _LIBC_MADVISE
+    if not sys.platform.startswith("linux"):
+        _LIBC_MADVISE = None
+        return None
+    try:
+        fn = ctypes.CDLL(None).madvise
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        _LIBC_MADVISE = fn
+    except Exception:
+        _LIBC_MADVISE = None
+    return _LIBC_MADVISE
+
+
+def _madvise_willneed(tensor: torch.Tensor) -> None:
+    if tensor.device.type != "cpu":
+        return
+    nbytes = tensor.numel() * tensor.element_size()
+    if nbytes < 262144:
+        return
+    fn = _get_madvise_fn()
+    if fn is None:
+        return
+    try:
+        addr = tensor.data_ptr()
+        aligned_addr = addr & ~(_PAGE_SIZE - 1)
+        aligned_end = (addr + nbytes + _PAGE_SIZE - 1) & ~(_PAGE_SIZE - 1)
+        fn(aligned_addr, aligned_end - aligned_addr, _MADVISE_WILLNEED)
+    except Exception:
+        pass
+
+
+def _clone_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.clone()
+
+
+def _commit_transcoded_layer(
+    sd: dict,
+    lk: str,
+    to_fp8: bool,
+    q_out: torch.Tensor,
+    sc_out: torch.Tensor | None,
+) -> None:
+    w_key = f"{lk}.weight"
+    s_key = f"{lk}.weight_scale"
+    cq_key = f"{lk}.comfy_quant"
+    if to_fp8:
+        sd[w_key] = q_out
+        sd[s_key] = sc_out
+        sd[cq_key] = _make_fp8_comfy_quant_tensor()
+    else:
+        sd[w_key] = q_out
+        sd.pop(s_key, None)
+        sd.pop(cq_key, None)
+
+
+def _transcode_int8_layers_hpu_pipelined(
+    sd: dict,
+    int8_layers: list[tuple[str, bool, int, bool, bool]],
+    work_device: torch.device,
+    h_cache: dict,
+) -> tuple[int, int]:
+    """Double-buffered pinned H2D/D2H pipeline with lookahead MADV_WILLNEED."""
+    cap = _MAX_PINNED_STAGE_BYTES
+    max_in_bytes = 0
+    max_out_bytes = 0
+    for lk, convrot, group_size, to_fp8, needs_math in int8_layers:
+        if not needs_math:
+            continue
+        w = sd[f"{lk}.weight"]
+        in_bytes = w.numel() * w.element_size()
+        out_bytes = w.numel() * (1 if to_fp8 else 2)
+        if in_bytes <= cap and in_bytes > max_in_bytes:
+            max_in_bytes = in_bytes
+        if out_bytes <= cap and out_bytes > max_out_bytes:
+            max_out_bytes = out_bytes
+
+    if max_in_bytes == 0 and max_out_bytes == 0:
+        fp8_count = 0
+        bf16_count = 0
+        for idx, (lk, convrot, group_size, to_fp8, _needs_math) in enumerate(int8_layers):
+            for ahead in range(idx + 1, min(len(int8_layers), idx + 1 + _PREFETCH_LOOKAHEAD)):
+                _madvise_willneed(sd[f"{int8_layers[ahead][0]}.weight"])
+            q_out, sc_out = _transcode_int8_weight_to_fp8_or_bf16(
+                sd[f"{lk}.weight"], sd.get(f"{lk}.weight_scale"), convrot, group_size, to_fp8, work_device, h_cache
+            )
+            _commit_transcoded_layer(sd, lk, to_fp8, q_out, sc_out)
+            if to_fp8:
+                fp8_count += 1
+            else:
+                bf16_count += 1
+        return fp8_count, bf16_count
+
+    h2d_slots = []
+    d2h_slots = []
+    try:
+        if max_in_bytes > 0:
+            h2d_slots = [torch.empty(max_in_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+        if max_out_bytes > 0:
+            d2h_slots = [torch.empty(max_out_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+    except Exception as e:
+        logging.debug("Krea2 HPU: pinned staging unavailable (%s), falling back to direct transcode", e)
+        h2d_slots.clear()
+        d2h_slots.clear()
+        fp8_count = 0
+        bf16_count = 0
+        for idx, (lk, convrot, group_size, to_fp8, _needs_math) in enumerate(int8_layers):
+            for ahead in range(idx + 1, min(len(int8_layers), idx + 1 + _PREFETCH_LOOKAHEAD)):
+                _madvise_willneed(sd[f"{int8_layers[ahead][0]}.weight"])
+            q_out, sc_out = _transcode_int8_weight_to_fp8_or_bf16(
+                sd[f"{lk}.weight"], sd.get(f"{lk}.weight_scale"), convrot, group_size, to_fp8, work_device, h_cache
+            )
+            _commit_transcoded_layer(sd, lk, to_fp8, q_out, sc_out)
+            if to_fp8:
+                fp8_count += 1
+            else:
+                bf16_count += 1
+        return fp8_count, bf16_count
+
+    free_h2d_q: queue.Queue = queue.Queue()
+    ready_h2d_q: queue.Queue = queue.Queue(maxsize=2)
+    stop_evt = threading.Event()
+    for buf in h2d_slots:
+        free_h2d_q.put(buf)
+
+    def _put_ready(item) -> bool:
+        while not stop_evt.is_set():
+            try:
+                ready_h2d_q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _prefetch_worker():
+        try:
+            n_layers = len(int8_layers)
+            for ahead in range(min(n_layers, _PREFETCH_LOOKAHEAD + 1)):
+                _madvise_willneed(sd[f"{int8_layers[ahead][0]}.weight"])
+            for idx, (lk, _convrot, _gs, _to_fp8, needs_math) in enumerate(int8_layers):
+                if stop_evt.is_set():
+                    return
+                ahead_idx = idx + _PREFETCH_LOOKAHEAD
+                if ahead_idx < n_layers:
+                    _madvise_willneed(sd[f"{int8_layers[ahead_idx][0]}.weight"])
+                w_src = sd[f"{lk}.weight"]
+                w_bytes = w_src.numel() * w_src.element_size()
+                if not needs_math or not h2d_slots or w_bytes > max_in_bytes:
+                    if not _put_ready((idx, None, None, None)):
+                        return
+                    continue
+                buf = None
+                while not stop_evt.is_set():
+                    try:
+                        buf = free_h2d_q.get(timeout=0.05)
+                        break
+                    except queue.Empty:
+                        continue
+                if buf is None:
+                    return
+                buf_view = buf[:w_bytes].view(w_src.dtype).view(w_src.shape)
+                buf_view.copy_(w_src if w_src.is_contiguous() else w_src.contiguous())
+                if not _put_ready((idx, buf, buf_view, None)):
+                    return
+        except Exception as exc:
+            _put_ready((-1, None, None, exc))
+
+    fp8_count = 0
+    bf16_count = 0
+    d2h_step = 0
+    slot_pending: list[tuple | None] = [None, None]
+    d2h_pool = ThreadPoolExecutor(max_workers=1) if d2h_slots else None
+    producer = threading.Thread(target=_prefetch_worker, name="krea2-hpu-prefetch", daemon=True)
+    producer.start()
+    failed = False
+    try:
+        with torch.no_grad():
+            for expected_idx in range(len(int8_layers)):
+                item = ready_h2d_q.get()
+                idx, h2d_buf, h2d_view, err = item
+                if err is not None:
+                    raise err
+                assert idx == expected_idx
+                lk, convrot, group_size, to_fp8, needs_math = int8_layers[idx]
+                w_key = f"{lk}.weight"
+                s_key = f"{lk}.weight_scale"
+                scale = sd.get(s_key)
+
+                if h2d_view is None:
+                    q_out, sc_out = _transcode_int8_weight_to_fp8_or_bf16(
+                        sd[w_key], scale, convrot, group_size, to_fp8, work_device, h_cache
+                    )
+                    _commit_transcoded_layer(sd, lk, to_fp8, q_out, sc_out)
+                else:
+                    q_dev = h2d_view.to(device=work_device)
+                    free_h2d_q.put(h2d_buf)
+                    wf = q_dev.float()
+                    del q_dev
+                    if scale is not None:
+                        s_dev = scale.to(device=work_device, dtype=torch.float32)
+                        wf = wf * s_dev
+                        del s_dev
+                    if convrot:
+                        out_f, in_f = wf.shape
+                        cache_key = (group_size, work_device)
+                        h_t = h_cache.get(cache_key)
+                        if h_t is None:
+                            h_t = _build_convrot_hadamard_t(group_size, work_device)
+                            h_cache[cache_key] = h_t
+                        wf = torch.matmul(wf.reshape(out_f, in_f // group_size, group_size), h_t).reshape(out_f, in_f)
+                    if not to_fp8:
+                        out_dev = wf.to(torch.bfloat16)
+                        del wf
+                        sc_cpu = None
+                    else:
+                        sc = wf.abs().amax().clamp_min(1e-12) / 224.0
+                        out_dev = (wf / sc).to(torch.float8_e4m3fn)
+                        del wf
+                        sc_cpu = sc.to(device="cpu", dtype=torch.float32).reshape(())
+                        del sc
+
+                    out_bytes = out_dev.numel() * out_dev.element_size()
+                    if d2h_pool is not None and out_bytes <= max_out_bytes:
+                        slot_idx = d2h_step & 1
+                        prev = slot_pending[slot_idx]
+                        if prev is not None:
+                            p_lk, p_to_fp8, p_fut, p_sc = prev
+                            _commit_transcoded_layer(sd, p_lk, p_to_fp8, p_fut.result(), p_sc)
+                            slot_pending[slot_idx] = None
+                        dst_view = d2h_slots[slot_idx][:out_bytes].view(out_dev.dtype).view(out_dev.shape)
+                        dst_view.copy_(out_dev)
+                        del out_dev
+                        fut = d2h_pool.submit(_clone_cpu_tensor, dst_view)
+                        slot_pending[slot_idx] = (lk, to_fp8, fut, sc_cpu)
+                        d2h_step += 1
+                    else:
+                        q_out = out_dev.to(device="cpu").contiguous()
+                        del out_dev
+                        _commit_transcoded_layer(sd, lk, to_fp8, q_out, sc_cpu)
+
+                if to_fp8:
+                    fp8_count += 1
+                else:
+                    bf16_count += 1
+    except Exception:
+        failed = True
+        stop_evt.set()
+        raise
+    finally:
+        stop_evt.set()
+        producer.join(timeout=10.0)
+        for slot_idx in range(len(slot_pending)):
+            prev = slot_pending[slot_idx]
+            if prev is not None:
+                p_lk, p_to_fp8, p_fut, p_sc = prev
+                try:
+                    q_done = p_fut.result()
+                    if not failed:
+                        _commit_transcoded_layer(sd, p_lk, p_to_fp8, q_done, p_sc)
+                except Exception:
+                    if not failed:
+                        raise
+                slot_pending[slot_idx] = None
+        if d2h_pool is not None:
+            d2h_pool.shutdown(wait=True)
+        h2d_slots.clear()
+        d2h_slots.clear()
+    return fp8_count, bf16_count
 
 _FORBIDDEN_OPTIONS = (
     "patches",
@@ -210,6 +493,8 @@ def prepare_krea2_hpu_fp8_state_dict(
         t0 = time.monotonic()
         promoted = 0
         cast_non_linear = 0
+        fp8_target_keys = []
+        fp8_aux_keys = []
         for k in list(sd.keys()):
             if not k.startswith(prefix):
                 continue
@@ -221,15 +506,25 @@ def prepare_krea2_hpu_fp8_state_dict(
                 and val.dtype == torch.float8_e4m3fn
                 and _is_krea2_fp8_target_layer(rel[:-len(".weight")])
             ):
-                layer_key = k[:-len(".weight")]
-                q_scaled, scale = comfy.quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(val)
-                sd[k] = q_scaled
-                sd[f"{layer_key}.weight_scale"] = scale
-                sd[f"{layer_key}.comfy_quant"] = _make_fp8_comfy_quant_tensor()
-                promoted += 1
+                fp8_target_keys.append(k)
             elif val.dtype == torch.float8_e4m3fn:
-                sd[k] = val.to(torch.bfloat16)
-                cast_non_linear += 1
+                fp8_aux_keys.append(k)
+        fp8_target_keys.sort(key=lambda key: sd[key].data_ptr())
+        for ahead in range(min(len(fp8_target_keys), _PREFETCH_LOOKAHEAD + 1)):
+            _madvise_willneed(sd[fp8_target_keys[ahead]])
+        for idx, k in enumerate(fp8_target_keys):
+            ahead_idx = idx + _PREFETCH_LOOKAHEAD
+            if ahead_idx < len(fp8_target_keys):
+                _madvise_willneed(sd[fp8_target_keys[ahead_idx]])
+            layer_key = k[:-len(".weight")]
+            q_scaled, scale = comfy.quant_ops.hpu_e4m3_pow2_scale_for_gaudi2(sd[k])
+            sd[k] = q_scaled
+            sd[f"{layer_key}.weight_scale"] = scale
+            sd[f"{layer_key}.comfy_quant"] = _make_fp8_comfy_quant_tensor()
+            promoted += 1
+        for k in fp8_aux_keys:
+            sd[k] = sd[k].to(torch.bfloat16)
+            cast_non_linear += 1
         model_config.quant_config = {"mixed_ops": True, "formats": ["float8_e4m3fn"]}
         logging.info(
             "Krea2 HPU: promoted unscaled FP8 checkpoint to native HPU FP8 (%d layers, %d aux -> bf16, %.2fs)",
@@ -276,12 +571,15 @@ def prepare_krea2_hpu_fp8_state_dict(
             return False
         rel_layer = lk[len(prefix):]
         to_fp8 = _is_krea2_fp8_target_layer(rel_layer)
-        if convrot or not to_fp8 or (scale is not None and scale.numel() != 1):
+        layer_needs_math = bool(convrot or not to_fp8 or (scale is not None and scale.numel() != 1))
+        if layer_needs_math:
             needs_device_math = True
-        int8_layers.append((lk, convrot, group_size, to_fp8))
+        int8_layers.append((lk, convrot, group_size, to_fp8, layer_needs_math))
 
     if not int8_layers:
         return False
+
+    int8_layers.sort(key=lambda item: sd[f"{item[0]}.weight"].data_ptr())
 
     work_device = torch.device("cpu")
     if needs_device_math and hasattr(torch, "hpu") and torch.hpu.is_available():
@@ -296,23 +594,23 @@ def prepare_krea2_hpu_fp8_state_dict(
     fp8_count = 0
     bf16_count = 0
     try:
-        for lk, convrot, group_size, to_fp8 in int8_layers:
-            w_key = f"{lk}.weight"
-            s_key = f"{lk}.weight_scale"
-            cq_key = f"{lk}.comfy_quant"
-            q_out, sc_out = _transcode_int8_weight_to_fp8_or_bf16(
-                sd[w_key], sd.get(s_key), convrot, group_size, to_fp8, work_device, h_cache
-            )
-            if to_fp8:
-                sd[w_key] = q_out
-                sd[s_key] = sc_out
-                sd[cq_key] = _make_fp8_comfy_quant_tensor()
-                fp8_count += 1
-            else:
-                sd[w_key] = q_out
-                sd.pop(s_key, None)
-                sd.pop(cq_key, None)
-                bf16_count += 1
+        if work_device.type == "hpu":
+            fp8_count, bf16_count = _transcode_int8_layers_hpu_pipelined(sd, int8_layers, work_device, h_cache)
+        else:
+            for ahead in range(min(len(int8_layers), _PREFETCH_LOOKAHEAD + 1)):
+                _madvise_willneed(sd[f"{int8_layers[ahead][0]}.weight"])
+            for idx, (lk, convrot, group_size, to_fp8, _needs_math) in enumerate(int8_layers):
+                ahead_idx = idx + _PREFETCH_LOOKAHEAD
+                if ahead_idx < len(int8_layers):
+                    _madvise_willneed(sd[f"{int8_layers[ahead_idx][0]}.weight"])
+                q_out, sc_out = _transcode_int8_weight_to_fp8_or_bf16(
+                    sd[f"{lk}.weight"], sd.get(f"{lk}.weight_scale"), convrot, group_size, to_fp8, work_device, h_cache
+                )
+                _commit_transcoded_layer(sd, lk, to_fp8, q_out, sc_out)
+                if to_fp8:
+                    fp8_count += 1
+                else:
+                    bf16_count += 1
     finally:
         h_cache.clear()
         if work_device.type == "hpu":

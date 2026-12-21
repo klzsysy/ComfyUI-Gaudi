@@ -12,10 +12,14 @@ values kept within Gaudi2's safe range (<= 224.0):
 Non-block quantized INT8 layers are stored in BF16. Raw non-linear FP8 tensors are cast to BF16.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import json
 import math
 import os
 from pathlib import Path
+import struct
+import sys
 import time
 
 import torch
@@ -23,6 +27,124 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from comfy import quant_ops
+
+_PREFETCH_LOOKAHEAD = 4
+_MAX_PINNED_STAGE_BYTES = 128 << 20
+_MADVISE_WILLNEED = 3
+_LIBC_MADVISE = False
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _get_madvise_fn():
+    global _LIBC_MADVISE
+    if _LIBC_MADVISE is not False:
+        return _LIBC_MADVISE
+    if not sys.platform.startswith("linux"):
+        _LIBC_MADVISE = None
+        return None
+    try:
+        fn = ctypes.CDLL(None).madvise
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        _LIBC_MADVISE = fn
+    except Exception:
+        _LIBC_MADVISE = None
+    return _LIBC_MADVISE
+
+
+def _madvise_willneed(tensor: torch.Tensor) -> None:
+    if tensor.device.type != "cpu":
+        return
+    nbytes = tensor.numel() * tensor.element_size()
+    if nbytes < 262144:
+        return
+    fn = _get_madvise_fn()
+    if fn is None:
+        return
+    try:
+        addr = tensor.data_ptr()
+        aligned_addr = addr & ~(_PAGE_SIZE - 1)
+        aligned_end = (addr + nbytes + _PAGE_SIZE - 1) & ~(_PAGE_SIZE - 1)
+        fn(aligned_addr, aligned_end - aligned_addr, _MADVISE_WILLNEED)
+    except Exception:
+        pass
+
+
+def _safetensors_sorted_keys(path: Path) -> list[str]:
+    with open(path, "rb") as f:
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(hlen))
+    entries = [
+        (info["data_offsets"][0], name)
+        for name, info in header.items()
+        if name != "__metadata__"
+    ]
+    entries.sort(key=lambda item: item[0])
+    return [name for _, name in entries]
+
+
+def _clone_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.clone()
+
+
+class _PinnedStage:
+    """Small double-buffered pinned H2D/D2H helper for offline HPU conversion."""
+
+    def __init__(self, cap_bytes: int = _MAX_PINNED_STAGE_BYTES):
+        self.cap = cap_bytes
+        self.h2d_buf = None
+        self.d2h_bufs = []
+        self.d2h_step = 0
+        self.pending = [None, None]
+        self.pool = None
+        try:
+            self.h2d_buf = torch.empty(cap_bytes, dtype=torch.uint8, pin_memory=True)
+            self.d2h_bufs = [torch.empty(cap_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+            self.pool = ThreadPoolExecutor(max_workers=1)
+        except Exception:
+            self.h2d_buf = None
+            self.d2h_bufs = []
+            self.pool = None
+
+    def to_device(self, tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+        nbytes = tensor.numel() * tensor.element_size()
+        if self.h2d_buf is not None and tensor.device.type == "cpu" and nbytes <= self.cap:
+            src = tensor if tensor.is_contiguous() else tensor.contiguous()
+            view = self.h2d_buf[:nbytes].view(src.dtype).view(src.shape)
+            view.copy_(src)
+            return view.to(device=device)
+        return tensor.to(device=device)
+
+    def store_from_device(self, output: dict, key: str, tensor_dev: torch.Tensor) -> None:
+        nbytes = tensor_dev.numel() * tensor_dev.element_size()
+        if self.pool is not None and self.d2h_bufs and nbytes <= self.cap:
+            slot = self.d2h_step & 1
+            prev = self.pending[slot]
+            if prev is not None:
+                p_key, p_fut = prev
+                output[p_key] = p_fut.result()
+                self.pending[slot] = None
+            dst = self.d2h_bufs[slot][:nbytes].view(tensor_dev.dtype).view(tensor_dev.shape)
+            dst.copy_(tensor_dev)
+            self.pending[slot] = (key, self.pool.submit(_clone_cpu_tensor, dst))
+            self.d2h_step += 1
+        else:
+            output[key] = tensor_dev.to(device="cpu").contiguous()
+
+    def close(self, output: dict, *, commit: bool = True) -> None:
+        for slot in range(len(self.pending)):
+            prev = self.pending[slot]
+            if prev is not None:
+                p_key, p_fut = prev
+                res = p_fut.result()
+                if commit:
+                    output[p_key] = res
+                self.pending[slot] = None
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+            self.pool = None
+        self.h2d_buf = None
+        self.d2h_bufs.clear()
 
 
 def _is_krea2_fp8_target_layer(rel_prefix: str, *, quantize_txtfusion: bool = True) -> bool:
@@ -74,14 +196,18 @@ def _read_quant_configs(handle, metadata: dict, source_keys: list[str], prefix: 
     return configs, removed
 
 
-def _quantize_float_to_fp8(value: torch.Tensor, work_device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_float_to_fp8(
+    value: torch.Tensor,
+    work_device: torch.device,
+    stage: _PinnedStage | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     with torch.no_grad():
-        wf = value.to(device=work_device, dtype=torch.float32)
+        wf = (stage.to_device(value, work_device) if stage is not None else value.to(device=work_device)).to(dtype=torch.float32)
         if not wf.isfinite().all():
             raise ValueError("Nonfinite source weight encountered during FP8 quantization")
         scale = wf.abs().amax().clamp_min(1e-12) / 224.0
         q_fp8 = (wf / scale).to(torch.float8_e4m3fn)
-        return q_fp8.to(device="cpu").contiguous(), scale.to(device="cpu", dtype=torch.float32).reshape(())
+        return q_fp8, scale.to(device="cpu", dtype=torch.float32).reshape(())
 
 
 def _dequantize_int8_fp32(
@@ -91,8 +217,11 @@ def _dequantize_int8_fp32(
     group_size: int,
     work_device: torch.device,
     h_cache: dict,
+    stage: _PinnedStage | None = None,
 ) -> torch.Tensor:
-    wf = weight_i8.to(device=work_device).float()
+    q_dev = stage.to_device(weight_i8, work_device) if stage is not None else weight_i8.to(device=work_device)
+    wf = q_dev.float()
+    del q_dev
     if scale is not None:
         wf = wf * scale.to(device=work_device, dtype=torch.float32)
     if convrot:
@@ -116,20 +245,28 @@ def convert(source, destination, *, device: str = "cpu", quantize_txtfusion: boo
         raise FileExistsError(destination)
 
     work_device = torch.device(device)
-    if work_device.type == "hpu" and not (hasattr(torch, "hpu") and torch.hpu.is_available()):
-        raise RuntimeError("HPU requested via --device hpu but torch.hpu is not available")
+    if work_device.type == "hpu":
+        try:
+            import habana_frameworks.torch  # noqa: F401
+        except Exception as e:
+            raise RuntimeError(f"HPU requested via --device hpu but habana_frameworks.torch failed to import: {e}") from e
+        if not (hasattr(torch, "hpu") and torch.hpu.is_available()):
+            raise RuntimeError("HPU requested via --device hpu but torch.hpu is not available")
 
     output: dict[str, torch.Tensor] = {}
     layers: dict[str, dict] = {}
     h_cache: dict = {}
+    stage = _PinnedStage() if work_device.type == "hpu" else None
     stats = {"fp8_from_float": 0, "fp8_from_raw_fp8": 0, "fp8_rescaled": 0, "fp8_from_int8_direct": 0, "fp8_from_int8_fp32": 0, "bf16_from_int8": 0, "bf16_from_raw_fp8": 0}
     started = time.monotonic()
     source_conversion = ""
+    failed = False
 
     try:
+        ordered_keys = _safetensors_sorted_keys(source)
         with safe_open(str(source), framework="pt", device="cpu") as handle:
             metadata = handle.metadata() or {}
-            source_keys = list(handle.keys())
+            source_keys = [k for k in ordered_keys if k in set(handle.keys())]
             key_set = set(source_keys)
             prefix = "model.diffusion_model." if "model.diffusion_model.blocks.0.attn.wq.weight" in key_set else ""
             if f"{prefix}blocks.0.attn.wq.weight" not in key_set:
@@ -139,9 +276,14 @@ def convert(source, destination, *, device: str = "cpu", quantize_txtfusion: boo
             source_conversion = metadata.get("conversion", "")
             raw_unscaled_fp8 = not configs and handle.get_slice(f"{prefix}blocks.0.attn.wq.weight").get_dtype() == "F8_E4M3"
 
-            for key in source_keys:
-                if key in removed:
-                    continue
+            work_keys = [k for k in source_keys if k not in removed]
+            for ahead in range(min(len(work_keys), _PREFETCH_LOOKAHEAD + 1)):
+                _madvise_willneed(handle.get_tensor(work_keys[ahead]))
+
+            for idx, key in enumerate(work_keys):
+                ahead_idx = idx + _PREFETCH_LOOKAHEAD
+                if ahead_idx < len(work_keys):
+                    _madvise_willneed(handle.get_tensor(work_keys[ahead_idx]))
                 value = handle.get_tensor(key)
                 if not key.startswith(prefix) or not key.endswith(".weight"):
                     if raw_unscaled_fp8 and value.dtype == torch.float8_e4m3fn:
@@ -181,18 +323,28 @@ def convert(source, destination, *, device: str = "cpu", quantize_txtfusion: boo
                             stats["fp8_from_int8_direct"] += 1
                         else:
                             with torch.no_grad():
-                                wf = _dequantize_int8_fp32(value, scale, convrot, group_size, work_device, h_cache)
+                                wf = _dequantize_int8_fp32(value, scale, convrot, group_size, work_device, h_cache, stage=stage)
                                 if target_fp8:
                                     sc_out = wf.abs().amax().clamp_min(1e-12) / 224.0
-                                    q_out = (wf / sc_out).to(torch.float8_e4m3fn)
-                                    output[key] = q_out.to(device="cpu").contiguous()
+                                    q_out_dev = (wf / sc_out).to(torch.float8_e4m3fn)
+                                    del wf
+                                    if stage is not None:
+                                        stage.store_from_device(output, key, q_out_dev)
+                                    else:
+                                        output[key] = q_out_dev.to(device="cpu").contiguous()
+                                    del q_out_dev
                                     output[f"{layer_key}.weight_scale"] = sc_out.to(device="cpu", dtype=torch.float32).reshape(())
                                     layers[rel_layer] = {"format": "float8_e4m3fn"}
                                     stats["fp8_from_int8_fp32"] += 1
                                 else:
-                                    output[key] = wf.to(device="cpu", dtype=torch.bfloat16).contiguous()
+                                    out_bf16_dev = wf.to(dtype=torch.bfloat16)
+                                    del wf
+                                    if stage is not None:
+                                        stage.store_from_device(output, key, out_bf16_dev)
+                                    else:
+                                        output[key] = out_bf16_dev.to(device="cpu").contiguous()
+                                    del out_bf16_dev
                                     stats["bf16_from_int8"] += 1
-                                del wf
                     else:
                         raise ValueError(f"Unsupported quantization format for {layer_key}: {conf}")
                 elif value.dtype == torch.float8_e4m3fn:
@@ -206,20 +358,33 @@ def convert(source, destination, *, device: str = "cpu", quantize_txtfusion: boo
                         output[key] = value.to(torch.bfloat16).contiguous()
                         stats["bf16_from_raw_fp8"] += 1
                 elif target_fp8 and value.dtype in (torch.float32, torch.bfloat16, torch.float16):
-                    q_out, sc_out = _quantize_float_to_fp8(value, work_device)
-                    output[key] = q_out
+                    q_out_dev, sc_out = _quantize_float_to_fp8(value, work_device, stage=stage)
+                    if stage is not None:
+                        stage.store_from_device(output, key, q_out_dev)
+                    else:
+                        output[key] = q_out_dev.to(device="cpu").contiguous()
+                    del q_out_dev
                     output[f"{layer_key}.weight_scale"] = sc_out
                     layers[rel_layer] = {"format": "float8_e4m3fn"}
                     stats["fp8_from_float"] += 1
                 else:
                     output[key] = value.contiguous()
 
+            if stage is not None:
+                stage.close(output, commit=True)
+                stage = None
+
             if prefix:
                 output = {
                     (k[len(prefix):] if k.startswith(prefix) else k): v
                     for k, v in output.items()
                 }
+    except Exception:
+        failed = True
+        raise
     finally:
+        if stage is not None:
+            stage.close(output, commit=not failed)
         h_cache.clear()
         if work_device.type == "hpu":
             torch.hpu.synchronize()

@@ -125,28 +125,57 @@ _E4M3_RESCALE_C_SOURCE = r"""
 #include <stddef.h>
 #include <stdint.h>
 
-int e4m3_needs_rescale_u8(const uint8_t* src, size_t n) {
-    for (size_t i = 0; i < n; i += 4096) {
-        size_t end = (i + 4096 < n) ? (i + 4096) : n;
-        for (size_t j = i; j < end; ++j) {
+int e4m3_needs_rescale_u8(const uint8_t* src, size_t n, int num_threads) {
+    if (n < 1048576u || num_threads < 2) {
+        for (size_t i = 0; i < n; i += 4096) {
+            size_t end = (i + 4096 < n) ? (i + 4096) : n;
+            for (size_t j = i; j < end; ++j) {
+                uint8_t m = src[j] & 0x7Fu;
+                if ((uint8_t)(m - 120u) < 7u) {
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    int found = 0;
+    volatile int stop = 0;
+    const size_t chunk = 65536u;
+    size_t n_chunks = (n + chunk - 1u) / chunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:found) num_threads(num_threads)
+#endif
+    for (size_t c = 0; c < n_chunks; ++c) {
+        if (stop) {
+            continue;
+        }
+        size_t start = c * chunk;
+        size_t end = (start + chunk < n) ? (start + chunk) : n;
+        for (size_t j = start; j < end; ++j) {
             uint8_t m = src[j] & 0x7Fu;
             if ((uint8_t)(m - 120u) < 7u) {
-                return 1;
+                found = 1;
+                stop = 1;
+                break;
             }
         }
     }
-    return 0;
+    return found ? 1 : 0;
 }
 
-uint8_t e4m3_max_finite_mag_u8(const uint8_t* src, size_t n) {
+uint8_t e4m3_max_finite_mag_u8(const uint8_t* src, size_t n, int num_threads) {
+    if (num_threads < 1) {
+        num_threads = 1;
+    }
     uint8_t max_m = 0u;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:max_m) num_threads(num_threads) if(n >= 1048576)
+#endif
     for (size_t i = 0; i < n; ++i) {
         uint8_t m = src[i] & 0x7Fu;
-        if (m < 127u && m > max_m) {
-            max_m = m;
-            if (max_m == 126u) {
-                return 126u;
-            }
+        uint8_t v = (m < 127u) ? m : 0u;
+        if (v > max_m) {
+            max_m = v;
         }
     }
     return max_m;
@@ -231,9 +260,9 @@ def _get_hpu_e4m3_rescale_lib():
                             except OSError:
                                 pass
             lib = ctypes.CDLL(so_path)
-            lib.e4m3_needs_rescale_u8.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.e4m3_needs_rescale_u8.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
             lib.e4m3_needs_rescale_u8.restype = ctypes.c_int
-            lib.e4m3_max_finite_mag_u8.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.e4m3_max_finite_mag_u8.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
             lib.e4m3_max_finite_mag_u8.restype = ctypes.c_uint8
             lib.u8_apply_lut256.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
             lib.u8_apply_lut256.restype = None
@@ -354,7 +383,7 @@ def hpu_e4m3_pow2_scale_for_gaudi2(weight, _use_c=True):
             w_u8 = w_u8.contiguous()
         lib = _get_hpu_e4m3_rescale_lib() if _use_c else None
         if lib is not None:
-            max_mag = int(lib.e4m3_max_finite_mag_u8(w_u8.data_ptr(), w_u8.numel()))
+            max_mag = int(lib.e4m3_max_finite_mag_u8(w_u8.data_ptr(), w_u8.numel(), _hpu_e4m3_rescale_threads()))
         else:
             max_mag = _cpu_max_e4m3_finite_mag_np(w_u8.numpy())
         if max_mag == 0:
@@ -403,10 +432,11 @@ def hpu_rescale_e4m3_weight_for_gaudi2(weight, scale, _use_c=True):
         n = w_u8.numel()
         lib = _get_hpu_e4m3_rescale_lib() if _use_c else None
         if lib is not None:
-            if not lib.e4m3_needs_rescale_u8(w_u8.data_ptr(), n):
+            threads = _hpu_e4m3_rescale_threads()
+            if not lib.e4m3_needs_rescale_u8(w_u8.data_ptr(), n, threads):
                 return weight.view(torch.float8_e4m3fn), scale
             out_t = torch.empty(w_u8.shape, dtype=torch.uint8)
-            lib.e4m3_halve_u8(w_u8.data_ptr(), out_t.data_ptr(), n, _hpu_e4m3_rescale_threads())
+            lib.e4m3_halve_u8(w_u8.data_ptr(), out_t.data_ptr(), n, threads)
             return out_t.view(torch.float8_e4m3fn), scale.float() * 2.0
         arr = w_u8.numpy()
         if not _cpu_has_e4m3_gt240_np(arr):
